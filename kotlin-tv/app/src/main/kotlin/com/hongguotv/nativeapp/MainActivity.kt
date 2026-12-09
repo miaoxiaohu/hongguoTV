@@ -1515,7 +1515,7 @@ class MainActivity: Activity() {
         val currentId=data.series.id
         // 不缓存：同系列结果每次都重新查，避免进别的剧再回来时看到的是上次那份快照。
         holder.addView(text("正在查找同系列剧…",13f,muted).apply { setPadding(0,dp(14),0,dp(8)) })
-        work({ repository.seasons(data.series) }, { rows ->
+        work({ repository.seasons(data.series, library.catalogue()) }, { rows ->
             // 回调可能落在别的剧上，回来时别把结果画到当前页面。
             if(screen=="detail" && detail?.series?.id==currentId && seasonsHolder===holder) renderSeasons(holder,rows,currentId)
         }, {

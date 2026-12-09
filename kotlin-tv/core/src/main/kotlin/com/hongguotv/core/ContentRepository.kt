@@ -24,13 +24,19 @@ data class Detail(val series: Series, val episodes: List<String>)
 /** One season of a multi-season series, plus the season number parsed out of its title. */
 data class SeasonEntry(val series: Series, val season: Int)
 
-private val SEASON_MARK = Regex("[（(【\\[]?\\s*第\\s*([0-9一二三四五六七八九十百零两]+)\\s*季\\s*[）)】\\]]?")
+private val SEASON_MARK_WITH_DI = Regex("[（(【\\[]?\\s*第\\s*([0-9一二三四五六七八九十百零两]+)\\s*季\\s*[）)】\\]]?")
+private val SEASON_MARK_BRACKETED = Regex("[（(【\\[]\\s*([0-9一二三四五六七八九十百零两]+)\\s*季\\s*[）)】\\]]")
+private val SEASON_MARK_SHORT = Regex("(?<![0-9一二三四五六七八九十百零两])([0-9]+|[一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九]百(?:零[一二三四五六七八九]|[一二三四五六七八九]?十[一二三四五六七八九]?)?)\\s*季(?=\\s*(?:$|[（(【\\[][^）)】\\]]+[）)】\\]]\\s*$))")
+private val TRAILING_ALIAS_BRACKET = Regex("^\\s*[（(【\\[][^）)】\\]]+[）)】\\]]\\s*$")
 private val CN_DIGITS = mapOf('零' to 0,'一' to 1,'二' to 2,'两' to 2,'三' to 3,'四' to 4,'五' to 5,'六' to 6,'七' to 7,'八' to 8,'九' to 9)
 private val EMPTY_BRACKETS = Regex("[（(【\\[]\\s*[）)】\\]]")
 
-/** "第七季" -> 7, "（第二季）" -> 2; null when the title carries no season marker. */
+private fun findSeasonMark(title: String): MatchResult? =
+    SEASON_MARK_WITH_DI.find(title) ?: SEASON_MARK_BRACKETED.find(title) ?: SEASON_MARK_SHORT.find(title)
+
+/** "第七季" -> 7, "（第二季）" -> 2, "十一季" -> 11; null when the title carries no season marker. */
 internal fun seasonNumber(title: String): Int? {
-    val raw = SEASON_MARK.find(title)?.groupValues?.get(1) ?: return null
+    val raw = findSeasonMark(title)?.groupValues?.get(1) ?: return null
     raw.toIntOrNull()?.let { return it.takeIf { n -> n > 0 } }
     // 中文数字。写法只有「十二」「二十」「一百零二」这类，简繁通用的十/百进位即可。
     var total = 0
@@ -63,9 +69,14 @@ internal fun seasonNumber(title: String): Int? {
     return n.takeIf { it > 0 }
 }
 
-/** Strip the season marker so all seasons of one show collapse onto the same base title. */
-internal fun seriesBaseTitle(title: String): String =
-    title.replace(SEASON_MARK, "").replace(EMPTY_BRACKETS, "").replace(Regex("\\s+"), " ").trim()
+/** Strip the season marker (and any trailing parenthetical alias after it) so all seasons collapse onto the same base title. */
+internal fun seriesBaseTitle(title: String): String {
+    val match = findSeasonMark(title) ?: return title.replace(EMPTY_BRACKETS, "").replace(Regex("\\s+"), " ").trim()
+    val before = title.substring(0, match.range.first)
+    val after = title.substring(match.range.last + 1)
+    val stripped = if (after.matches(TRAILING_ALIAS_BRACKET)) before else before + after
+    return stripped.replace(EMPTY_BRACKETS, "").replace(Regex("\\s+"), " ").trim()
+}
 
 /** Whitespace and punctuation carry no meaning when looking for a show by name. */
 private val SEARCH_NOISE = Regex("[\\s\\p{P}\\p{S}]+")
@@ -337,6 +348,25 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
     private val addressLock=Any()
     private val identityLock=Any()
     private val rankingLock=Any()
+    private val searchLock=Any()
+    private data class CachedSearch(val items: List<Series>, val fetchedAt: Long)
+    private val searchCache=object: LinkedHashMap<String,CachedSearch>(16,0.75f,true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String,CachedSearch>?) = size > 8
+    }
+    private fun cachedSiteRows(siteKeyword: String): List<Series> = synchronized(searchLock) {
+        val entry=searchCache[siteKeyword] ?: return emptyList()
+        if(clock()-entry.fetchedAt >= SEARCH_CACHE_TTL_MS) {
+            searchCache.remove(siteKeyword)
+            return emptyList()
+        }
+        entry.items
+    }
+    private fun cacheSiteRows(siteKeyword: String, rows: List<Series>) = synchronized(searchLock) {
+        searchCache[siteKeyword]=CachedSearch(rows,clock())
+    }
+    private fun clearCachedSiteRows(siteKeyword: String) = synchronized(searchLock) {
+        searchCache.remove(siteKeyword)
+    }
 
     /**
      * Registers one anonymous device, or hands back the one this repository already has.
@@ -636,9 +666,14 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         // 两条都问 —— 索引答不上来的时候，多半正是站上新剧还没被走查收进去的时候，
         // 而搜索结果那一条路对半截词是找不到它的（见 [siteRows]）。
         var serverProblem=ServerSearchProblem.NONE
-        val serverRows=if(page==1) try { siteRows(siteKeyword,localRows.isEmpty()) }
-        catch(e: Exception) { serverProblem=classifyServerFailure(e); emptyList() }
-        else emptyList()
+        val serverRows=if(page==1) try {
+            val maxPages=if(localRows.size>=SEARCH_PAGE_SIZE) 1 else SITE_SEARCH_MAX_PAGES
+            siteRows(siteKeyword,keyword,truncated,localRows.isEmpty(),maxPages).also { cacheSiteRows(siteKeyword,it) }
+        } catch(e: Exception) {
+            clearCachedSiteRows(siteKeyword)
+            serverProblem=classifyServerFailure(e)
+            emptyList()
+        } else cachedSiteRows(siteKeyword)
         // 分类过滤只在索引真能分类时才生效。索引里的每部剧都记着自己属于哪套目录，才谈得上
         // 「只看漫剧」；索引还欠着标签时（刚装上、或正在补建），硬过滤会把服务端的补位行全判成
         // 「不属于真人剧」而丢掉，搜什么都不出东西 —— 一个看起来生效、实际把人全筛没了的开关，
@@ -658,31 +693,29 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         // finds nothing at all those rows are the only thing left to show, and they are shown whole
         // under the 「以下是同类推荐」 notice instead.
         val filler = if(localRows.isEmpty()) unseen else unseen.filter { answers(it.title,keyword,truncated) }
-        val window = when {
+        val window: List<Series>
+        val total: Int
+        val matched: Int
+        if(localRows.isEmpty()) {
             // No index, or the index matched nothing: the server rows are all there is.
             // 命中的排前面，同类推荐排后面。站方搜索结果那一条路给的是十条同类热门，
             // 而新剧常常只在联想建议那一行里 —— 排在十条不相干的后面，就等于没有。
-            localRows.isEmpty() -> if(page>1) emptyList() else {
-                val hits=scoped.filter { answers(it.title,keyword,truncated) }
-                val hitIds=hits.mapTo(HashSet()) { it.id }
-                hits + scoped.filterNot { it.id in hitIds }
-            }
-            else -> {
-                val slice = localRows.drop((page-1)*SEARCH_PAGE_SIZE).take(SEARCH_PAGE_SIZE).toMutableList()
-                // Only the first page borrows room from the server, so paging never drifts between
-                // two different orderings.
-                if(page==1 && slice.size<SEARCH_PAGE_SIZE) slice += filler.take(SEARCH_PAGE_SIZE-slice.size)
-                slice
-            }
+            val hits=scoped.filter { answers(it.title,keyword,truncated) }
+            val hitIds=hits.mapTo(HashSet()) { it.id }
+            val ordered=hits + scoped.filterNot { it.id in hitIds }
+            window=ordered.drop((page-1)*SEARCH_PAGE_SIZE).take(SEARCH_PAGE_SIZE)
+            total=ordered.size
+            matched=hits.size
+        } else {
+            val combined=localRows + filler
+            window=combined.drop((page-1)*SEARCH_PAGE_SIZE).take(SEARCH_PAGE_SIZE)
+            // A local hit counts even when the word is only in the tags — 《雾锁情迷》 carries a
+            // 「总裁」 tag — otherwise the tab would claim 「站内没有《总裁》」 while listing exactly
+            // the shows that matched it.
+            matched=localTotal + filler.size
+            total=localTotal + filler.size
         }
-        val hasMore = localTotal > page*SEARCH_PAGE_SIZE
-        // A local hit counts even when the word is only in the tags — 《雾锁情迷》 carries a
-        // 「总裁」 tag — otherwise the tab would claim 「站内没有《总裁》」 while listing exactly
-        // the shows that matched it.
-        val matched = localTotal + filler.count { answers(it.title,keyword,truncated) }
-        // What paging will walk in total. Server filler is counted only on page one, where it is
-        // actually merged in, so the number does not change as the user turns pages.
-        val total = localTotal + if(page==1) filler.size else 0
+        val hasMore = total > page*SEARCH_PAGE_SIZE
         return CatalogPage(window.distinctBy { it.id },hasMore,null,matched,total,fuzzy,serverProblem=serverProblem)
     }
     /**
@@ -700,24 +733,27 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         e is org.json.JSONException -> ServerSearchProblem.REJECTED
         else -> ServerSearchProblem.UNAVAILABLE
     }
+    private data class SiteSearchPage(val items: List<Series>, val hasMore: Boolean)
+
     /**
-     * 站方搜索的十条补位行。
+     * 站方搜索的一页（每页 10 条）。
      *
      * 2026-10-22 实测：站方把 `/search/{关键词}` 改成了**纯前端渲染** —— HTML 里不再有
      * `_ROUTER_DATA` 数据块（三个不同关键词返回的页面字节完全相同），数据改由
      * `/api/search/result?query=…` 下发。**参数名是 `query`，不是 `keyword`**（用 keyword
      * 回的是 400，用 query 才回 200）。
      *
-     * 字段形状和当年 SSR 那份一模一样（`searchList[].video_data.*`），所以解析照旧。
-     * 这个接口还能翻页（请求参数 `page`，响应里是 `pageNum`/`totalPages`/`hasMore`），
-     * 但 App 的搜索主体是本机索引，站方这一路仍然只问第一页 —— 它只是补位。
-     *
+     * 第 1 页不带 `page` 参数以保持兼容；第 2 页起带 `&page=$page`。
      * 这个接口只收 30 个字（[SITE_QUERY_LIMIT]），超了回 400。截断在 [search] 里做。
      */
-    private fun publicSearch(keyword: String): List<Series> {
-        val body=text("$site/api/search/result?query=${Signer.encode(keyword)}")
-        val rows=JSONObject(body).optJSONArray("searchList") ?: throw SearchShapeChangedException()
-        return valid(rows.objects().map(::card))
+    private fun publicSearchPage(keyword: String, page: Int = 1): SiteSearchPage {
+        val pageParam=if(page>1) "&page=$page" else ""
+        val body=text("$site/api/search/result?query=${Signer.encode(keyword)}$pageParam")
+        val json=JSONObject(body)
+        val rows=json.optJSONArray("searchList") ?: throw SearchShapeChangedException()
+        val items=valid(rows.objects().map(::card))
+        val hasMore=json.optBoolean("hasMore",false) && items.isNotEmpty()
+        return SiteSearchPage(items,hasMore)
     }
     /**
      * 站方的两条路，合起来才是「新剧搜得到」的那一条路。
@@ -731,20 +767,38 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      * 半截词，它都把这部剧排在**第一行**（同一天实测）。新剧还没进本机索引时，这是唯一一条
      * 能找到它的路 —— 而本机索引要等走查目录才收得到，站上新到目录里得再等一天。
      *
-     * 只在索引没答上来的时候问它：索引答上来了，页面上已经有三十条本机索引的结果，
-     * 再多问一次只是多一个请求；索引答不上来，正是「站上新剧还没收录」的时候。
-     *
-     * 两条路各坏各的：只坏一条的时候，手上还有站方的行，说「站方不可用」就是把有的东西说成没有。
-     * 两条都空才算站方没答上来。
+     * 多季长剧在搜索结果里会铺到第 2–4 页（如「凡人仙葫」共 30 季跨第 1–4 页），仅拿第 1 页
+     * 10 条会漏掉大量季数。若第 1 页有字面命中或联想建议命中，继续按页拉取并提前在无新内容时止步。
      */
-    private fun siteRows(keyword: String, askSuggestion: Boolean): List<Series> {
+    private fun siteRows(keyword: String, rawKeyword: String, truncated: Boolean, askSuggestion: Boolean, maxPages: Int): List<Series> {
         val rows=mutableListOf<Series>()
         var failure: Exception?=null
         // 「答了」和「答回几行」是两件事：站方对一个没有的剧回一个空列表，那是答案，不是故障。
         var answered=false
-        try { rows+=publicSearch(keyword); answered=true } catch(e: Exception) { failure=e }
+        var page1: SiteSearchPage?=null
+        try { page1=publicSearchPage(keyword,1); rows+=page1.items; answered=true } catch(e: Exception) { failure=e }
+        var suggestionRows=emptyList<Series>()
         if(askSuggestion) {
-            try { rows+=suggestionSearch(keyword); answered=true } catch(e: Exception) { if(failure==null) failure=e }
+            try { suggestionRows=suggestionSearch(keyword); rows+=suggestionRows; answered=true } catch(e: Exception) { if(failure==null) failure=e }
+        }
+        if(page1!=null && page1.hasMore && maxPages>1) {
+            val hasLiteralHits=page1.items.any { answers(it.title,rawKeyword,truncated) }
+            val hasSuggestionHits=suggestionRows.isNotEmpty()
+            val seenResultIds=page1.items.mapTo(HashSet()) { it.id }
+            val limit=when {
+                hasLiteralHits -> maxPages
+                hasSuggestionHits -> minOf(maxPages,SITE_SEARCH_FUZZY_PAGES)
+                else -> 1
+            }
+            for(p in 2..limit) {
+                val next=try { publicSearchPage(keyword,p) }
+                catch(e: CancelledException) { throw e }
+                catch(_: Exception) { break }
+                val fresh=next.items.filter { seenResultIds.add(it.id) }
+                rows+=next.items
+                if(!next.hasMore || fresh.isEmpty()) break
+                if(hasLiteralHits && next.items.none { answers(it.title,rawKeyword,truncated) }) break
+            }
         }
         if(!answered && failure!=null) throw failure
         return rows.distinctBy { it.id }
@@ -863,18 +917,31 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      * Returns the current series' siblings only; it is never empty-throwing, because a lone-season
      * show is the normal case and must not surface an error.
      */
-    fun seasons(series: Series): List<SeasonEntry> {
+    fun seasons(series: Series, local: CatalogueIndex? = null): List<SeasonEntry> {
         if(!series.id.matches(Regex("[0-9]{1,30}"))) return emptyList()
         val base=seriesBaseTitle(series.title)
-        if(base.isBlank()) return emptyList()
-        val found=mutableListOf<SeasonEntry>()
-        val rows=runCatching { search(base,1).items }.getOrElse { return emptyList() }
-        for(row in rows) {
-            if(seriesBaseTitle(row.title)!=base) continue
-            val number=seasonNumber(row.title) ?: 1   // 无季号者即第一季
-            found+=SeasonEntry(row,number)
+        val normalizedBase=normalizeForSearch(base)
+        if(normalizedBase.isEmpty()) return emptyList()
+        val siteKeyword=base.take(SITE_QUERY_LIMIT)
+        val collected=mutableListOf<Series>()
+        if(local!=null) runCatching { collected+=local.search(base,200) }
+        val seenSiteIds=HashSet<String>()
+        for(p in 1..SEASONS_MAX_PAGES) {
+            val page=try { publicSearchPage(siteKeyword,p) }
+            catch(e: CancelledException) { throw e }
+            catch(_: Exception) { break }
+            val fresh=page.items.filter { seenSiteIds.add(it.id) }
+            collected+=fresh
+            if(!page.hasMore || fresh.isEmpty()) break
+            val hasRelevant=page.items.any { mentions(it.title,base) || normalizeForSearch(seriesBaseTitle(it.title))==normalizedBase }
+            if(!hasRelevant) break
         }
-        return found.distinctBy { it.series.id }.sortedBy { it.season }
+        runCatching { collected+=suggestionSearch(siteKeyword) }
+        return collected
+            .filter { normalizeForSearch(seriesBaseTitle(it.title))==normalizedBase }
+            .distinctBy { it.id }
+            .map { SeasonEntry(it,seasonNumber(it.title) ?: 1) }   // 无季号者即第一季
+            .sortedBy { it.season }
     }
 
     /**
@@ -2002,6 +2069,10 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
          * cap came up empty for a search that plainly had more.
          */
         const val SEARCH_LOCAL_LIMIT = 5000
+        private const val SITE_SEARCH_MAX_PAGES = 5
+        private const val SITE_SEARCH_FUZZY_PAGES = 4
+        private const val SEASONS_MAX_PAGES = 8
+        private const val SEARCH_CACHE_TTL_MS = 5 * 60_000L
         fun extractRouter(html: String): JSONObject {
             val marker=html.indexOf("_ROUTER_DATA"); if(marker<0) throw IOException("页面没有内容数据")
             val first=html.indexOf('{',marker); if(first<0) throw IOException("页面数据格式错误")

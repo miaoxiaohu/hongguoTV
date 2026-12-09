@@ -1364,6 +1364,9 @@ class ContentRepositoryTest {
     private fun searchPage(vararg rows: String) =
         """{"searchList":[${rows.joinToString(",")}],"totalCount":"${rows.size}","pageNum":1,"hasMore":false}"""
 
+    private fun searchPaged(hasMore: Boolean, pageNum: Int, vararg rows: String) =
+        """{"searchList":[${rows.joinToString(",")}],"totalCount":"${rows.size}","pageNum":$pageNum,"hasMore":$hasMore}"""
+
     private fun searchRow(id: String, title: String, episodes: Int = 8) =
         """{"video_data":{"series_id":"$id","series_title":"$title","episode_cnt":$episodes}}"""
 
@@ -1995,5 +1998,136 @@ class ContentRepositoryTest {
     @Test fun seasonsSwallowsSearchFailuresInsteadOfSurfacingThem() {
         val repo=repository { "<html>没有数据</html>" }
         assertTrue(repo.seasons(Series("1","某剧")).isEmpty())
+    }
+
+    @Test fun seasonNumberAndBaseTitleHandleOmittedDiAndTrailingAlias() {
+        assertEquals(11, seasonNumber("凡人仙葫十一季"))
+        assertEquals(11, seasonNumber("凡人仙葫11季"))
+        assertEquals(3, seasonNumber("某剧（三季）"))
+        assertEquals(19, seasonNumber("凡人仙葫十九季（灵葫仙缘）"))
+        assertEquals("凡人仙葫", seriesBaseTitle("凡人仙葫十一季"))
+        assertEquals("凡人仙葫", seriesBaseTitle("凡人仙葫11季"))
+        assertEquals("某剧", seriesBaseTitle("某剧（三季）"))
+        assertEquals("凡人仙葫", seriesBaseTitle("凡人仙葫十九季（灵葫仙缘）"))
+        // 非季号用词不能误判成季数
+        assertNull(seasonNumber("四季如春"))
+        assertNull(seasonNumber("爱在四季"))
+        assertNull(seasonNumber("又是一季"))
+        assertEquals("四季如春", seriesBaseTitle("四季如春"))
+        assertEquals("爱在四季", seriesBaseTitle("爱在四季"))
+    }
+
+    @Test fun seasonsPagesSiteResultsAndMergesLocalAndSuggestion() {
+        val pagesAsked=mutableListOf<Int>()
+        val repo=repository { request ->
+            when(request.url.encodedPath) {
+                "/api/search/result" -> {
+                    val p=request.url.queryParameter("page")?.toInt() ?: 1
+                    pagesAsked += p
+                    when(p) {
+                        1 -> searchPaged(true,1,searchRow("11","凡人仙葫十一季"),searchRow("90","凡人仙葫之问道第一季"))
+                        2 -> searchPaged(true,2,searchRow("19","凡人仙葫十九季（灵葫仙缘）"),searchRow("1","凡人仙葫第一季"))
+                        3 -> searchPaged(true,3,searchRow("99","无关热门剧"))
+                        else -> error("should stop before page $p")
+                    }
+                }
+                "/api/search/suggestion/" -> suggestionPage(suggestionRow("2","凡人仙葫第二季"))
+                V5_PATH -> ""
+                else -> error("unexpected ${request.url}")
+            }
+        }
+        val local=CatalogueIndex(listOf(Series("3","凡人仙葫第三季"),Series("91","凡人仙葫之问道第二季")))
+        val seasons=repo.seasons(Series("1","凡人仙葫第一季"),local)
+        assertEquals(listOf(1,2,3),pagesAsked)
+        assertEquals(listOf(1,2,3,11,19),seasons.map { it.season })
+        assertEquals(listOf("1","2","3","11","19"),seasons.map { it.series.id })
+    }
+
+    @Test fun searchPagesLiteralSiteResultsAndServesPageTwoFromCache() {
+        val resultPages=mutableListOf<Int>()
+        val repo=repository { request ->
+            when(request.url.encodedPath) {
+                "/api/search/result" -> {
+                    val p=request.url.queryParameter("page")?.toInt() ?: 1
+                    resultPages += p
+                    val rows=(1..10).map { i ->
+                        val n=(p-1)*10+i
+                        searchRow(n.toString(),"凡人仙葫第${n}季")
+                    }.toTypedArray()
+                    searchPaged(p<4,p,*rows)
+                }
+                "/api/search/suggestion/" -> suggestionPage()
+                V5_PATH -> ""
+                else -> error("unexpected ${request.url}")
+            }
+        }
+        val p1=repo.search("凡人仙葫",1)
+        assertEquals(listOf(1,2,3,4),resultPages)
+        assertEquals(30,p1.items.size)
+        assertEquals(40,p1.totalHits)
+        assertEquals(40,p1.matchedCount)
+        assertTrue(p1.hasMore)
+
+        // 翻到第 2 页只读缓存，不再发任何网络请求
+        resultPages.clear()
+        val p2=repo.search("凡人仙葫",2)
+        assertTrue(resultPages.isEmpty())
+        assertEquals(10,p2.items.size)
+        assertFalse(p2.hasMore)
+        assertEquals("31",p2.items.first().id)
+    }
+
+    @Test fun searchPagesAliasQueryWhenSuggestionHasHits() {
+        val resultPages=mutableListOf<Int>()
+        val repo=repository { request ->
+            when(request.url.encodedPath) {
+                "/api/search/result" -> {
+                    val p=request.url.queryParameter("page")?.toInt() ?: 1
+                    resultPages += p
+                    val rows=(1..10).map { i ->
+                        val n=(p-1)*10+i
+                        searchRow(n.toString(),"凡人仙葫第${n}季")
+                    }.toTypedArray()
+                    searchPaged(true,p,*rows)
+                }
+                "/api/search/suggestion/" -> suggestionPage(suggestionRow("1","凡人仙葫第一季"))
+                V5_PATH -> ""
+                else -> error("unexpected ${request.url}")
+            }
+        }
+        val p1=repo.search("凡人葫芦",1)
+        assertEquals(listOf(1,2,3,4),resultPages)
+        assertEquals(30,p1.items.size)
+        assertEquals(40,p1.totalHits)
+        assertTrue(p1.hasMore)
+    }
+
+    @Test fun searchStopsAtPageOneForUnknownShowAndWhenLocalFillsPage() {
+        val unknownPages=mutableListOf<Int>()
+        val unknownRepo=repository { request ->
+            when(request.url.encodedPath) {
+                "/api/search/result" -> {
+                    unknownPages += request.url.queryParameter("page")?.toInt() ?: 1
+                    searchPaged(true,1,searchRow("901","人在北凉"),searchRow("902","大庆第一帝"))
+                }
+                "/api/search/suggestion/" -> suggestionPage(suggestionRow("903","庆余年解读",wordType="title"))
+                V5_PATH -> ""
+                else -> error("unexpected ${request.url}")
+            }
+        }
+        val unknown=unknownRepo.search("庆余年",1)
+        assertEquals(listOf(1),unknownPages)
+        assertEquals(0,unknown.matchedCount)
+
+        val localPages=mutableListOf<Int>()
+        val localRepo=repository { request ->
+            localPages += request.url.queryParameter("page")?.toInt() ?: 1
+            searchPaged(true,1,searchRow("999","凡人仙葫外传"))
+        }
+        val local=CatalogueIndex((1..30).map { Series(it.toString(),"凡人仙葫第${it}季") })
+        val filled=localRepo.search("凡人仙葫",1,ContentType.SHORT,local)
+        assertEquals(listOf(1),localPages)
+        assertEquals(31,filled.totalHits)
+        assertTrue(filled.hasMore)
     }
 }
