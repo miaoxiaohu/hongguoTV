@@ -4,6 +4,16 @@
 
 电视「检查更新」弹窗里那句短说明，取自每份 `RELEASE_<版本>.md` 中 `<!-- notes -->` 与 `<!-- /notes -->` 之间的块，改文件别动标记。
 
+## 1.0.5 · 搜索链路稳定性加固（身份轮换重试、缓存键隔离、联想 503 重试）
+
+2026-12-11：针对 1.0.4 全面排查发现的 3 处搜索边界问题进行加固：App v5 搜索补齐匿名身份软封时的冷却换号重试；细化搜索短缓存键消除跨分类与超长词串缓存；官网联想接口偶发 503 时短退避自动重试一次。
+[完整说明](RELEASE_1.0.5.md)
+
+- **`ContentRepository.appSearchPage()`**：全部 host 空答/非预期响应时按 `rotatePlaybackIdentity` 冷却规则换号再试一轮；断网等异常不误换号。
+- **`ContentRepository.search()` / `searchCache`**：缓存键改为完整关键词 + 拉取深度 + 联想开关，避免跨分类和 >30 字同前缀查询串缓存。
+- **`ContentRepository.suggestionSearch()`**：遇 `HTTP 503` 短退避 200ms 自动重试 1 次（响应取消中断）。
+- 单测与验证：新增 3 组回归单测；`:core:test`、`:core:installDist`、`:app:testDebugUnitTest`、`:app:lintRelease` 全绿。
+
 ## 1.0.4 · 搜索切换至 App v5 签名接口（修复官网风控导致结果退化为 10 条）
 
 2026-12-11：2026-12-10 起站方官网 `/api/search/result` 接入风控签名校验（无 `msToken`/`a_bogus` 回 HTTP 444），导致搜索高频退化为仅靠联想建议的 10 条结果。这一版改为优先走站方 App v5 签名剧集搜索接口 `/reading/bookapi/search/tab/v/`（`tab_type=29`），每页 20 部剧且游标稳定翻页，官网保留为降级兜底。

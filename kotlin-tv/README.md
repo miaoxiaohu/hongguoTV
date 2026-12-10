@@ -13,6 +13,12 @@
 
 现行播放取址走站方 v5 协议，自 1.0.0 起将易变的协议数据（medusa 明文字段表、magic/sbox、门地址与设备档案）外置到仓库根的 [playback-profile.json](../playback-profile.json)，端上启动时自动拉取覆盖内置默认。早期实测脉络见 [站方取址接口实测](../docs/research/2026-10-28-hongguo-playback-endpoint.md)。
 
+## 1.0.5 修复
+
+- **搜索链路稳定性加固**：`appSearchPage()` 在全部 host 空答时按冷却规则轮换匿名身份重试（断网不误换号）；细化 `searchCache` 缓存键消除跨分类与超长词串缓存；`suggestionSearch()` 遇官网 503 抖动自动 200ms 退避重试一次。
+
+逐条说明见 [1.0.5 发布说明](RELEASE_1.0.5.md)。正式包沿用同一套发布签名，可直接覆盖安装并保留收藏和观看记录。
+
 ## 1.0.4 修复
 
 - **搜索切换至 App v5 签名接口**：适配 2026-12-10 起站方官网 `/api/search/result` 接入 `msToken`/`a_bogus` 风控校验（裸请求高频 HTTP 444 退化为 10 条结果）的变化；主搜与「同系列剧」优先走站方 App v5 签名剧集接口 `/reading/bookapi/search/tab/v/`（`tab_type=29`，每页 20 部剧、游标稳定翻页），官网保留为降级兜底，并补充多季聚类翻页判断。
