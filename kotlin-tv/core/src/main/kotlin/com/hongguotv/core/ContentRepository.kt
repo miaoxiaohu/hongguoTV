@@ -78,6 +78,39 @@ internal fun seriesBaseTitle(title: String): String {
     return stripped.replace(EMPTY_BRACKETS, "").replace(Regex("\\s+"), " ").trim()
 }
 
+/**
+ * 将搜索结果中的同系列多季剧保序聚集，并按季号升序排列。
+ *
+ * - 跨剧顺序不变：按每个系列首次出现的位置占位，不打乱单季剧或泛关键词的相关度顺序。
+ * - 组内季号升序：同系列多季剧聚在一起，按季号从小到大排列（无季号按第 1 季排在显式「第一季」之前，
+ *   同季号再按标题与 id 稳定兜底）。
+ */
+internal fun orderSeriesBySeason(items: List<Series>): List<Series> {
+    if (items.size <= 1) return items
+    val groups = LinkedHashMap<String, MutableList<Series>>(items.size)
+    for (item in items) {
+        val base = normalizeForSearch(seriesBaseTitle(item.title))
+        val key = if (base.isNotEmpty()) base else "\u0000${item.id}"
+        groups.getOrPut(key) { mutableListOf() }.add(item)
+    }
+    val out = ArrayList<Series>(items.size)
+    for (group in groups.values) {
+        if (group.size <= 1) {
+            out += group
+        } else {
+            out += group.sortedWith(
+                compareBy<Series>(
+                    { seasonNumber(it.title) ?: 1 },
+                    { if (seasonNumber(it.title) == null) 0 else 1 },
+                    { it.title },
+                    { it.id }
+                )
+            )
+        }
+    }
+    return out
+}
+
 /** Whitespace and punctuation carry no meaning when looking for a show by name. */
 private val SEARCH_NOISE = Regex("[\\s\\p{P}\\p{S}]+")
 
@@ -698,18 +731,24 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         val window: List<Series>
         val total: Int
         val matched: Int
+        val orderBySeason = seasonNumber(keyword) == null
         if(localRows.isEmpty()) {
             // No index, or the index matched nothing: the server rows are all there is.
             // 命中的排前面，同类推荐排后面。站方搜索结果那一条路给的是十条同类热门，
             // 而新剧常常只在联想建议那一行里 —— 排在十条不相干的后面，就等于没有。
-            val hits=scoped.filter { answers(it.title,keyword,truncated) }
+            // 用户未指定具体季号时，同系列多季剧在各自区块内按季号升序排列；若已指明季号则保留相关度先后，避免把目标季压到后面。
+            val rawHits=scoped.filter { answers(it.title,keyword,truncated) }
+            val hits=if(orderBySeason) orderSeriesBySeason(rawHits) else rawHits
             val hitIds=hits.mapTo(HashSet()) { it.id }
-            val ordered=hits + scoped.filterNot { it.id in hitIds }
+            val rawRest=scoped.filterNot { it.id in hitIds }
+            val rest=if(orderBySeason) orderSeriesBySeason(rawRest) else rawRest
+            val ordered=hits + rest
             window=ordered.drop((page-1)*SEARCH_PAGE_SIZE).take(SEARCH_PAGE_SIZE)
             total=ordered.size
             matched=hits.size
         } else {
-            val combined=localRows + filler
+            val rawCombined=localRows + filler
+            val combined=if(orderBySeason) orderSeriesBySeason(rawCombined) else rawCombined
             window=combined.drop((page-1)*SEARCH_PAGE_SIZE).take(SEARCH_PAGE_SIZE)
             // A local hit counts even when the word is only in the tags — 《雾锁情迷》 carries a
             // 「总裁」 tag — otherwise the tab would claim 「站内没有《总裁》」 while listing exactly
@@ -1115,7 +1154,14 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
             .filter { normalizeForSearch(seriesBaseTitle(it.title))==normalizedBase }
             .distinctBy { it.id }
             .map { SeasonEntry(it,seasonNumber(it.title) ?: 1) }   // 无季号者即第一季
-            .sortedBy { it.season }
+            .sortedWith(
+                compareBy<SeasonEntry>(
+                    { it.season },
+                    { if (seasonNumber(it.series.title) == null) 0 else 1 },
+                    { it.series.title },
+                    { it.series.id }
+                )
+            )
     }
 
     /**

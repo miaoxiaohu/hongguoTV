@@ -2351,4 +2351,52 @@ class ContentRepositoryTest {
         assertEquals(1, p1.items.size)
         assertEquals("77", p1.items.first().id)
     }
+
+    @Test fun searchOrdersMultiSeasonSeriesAscendingWhilePreservingCrossShowOrder() {
+        val repo = repository(
+            appSearch = {
+                appSearchPageJson(
+                    false, 8, "sid_order", "8",
+                    appSearchRow("11", "凡人仙葫十一季"),
+                    appSearchRow("90", "凡人仙葫外传"),
+                    appSearchRow("1", "凡人仙葫第一季"),
+                    appSearchRow("303", "凡人仙葫之仙帝第三季"),
+                    appSearchRow("2", "凡人仙葫第二季"),
+                    appSearchRow("0", "凡人仙葫"),
+                    appSearchRow("301", "凡人仙葫之仙帝第一季"),
+                    appSearchRow("19", "凡人仙葫十九季（灵葫仙缘）"),
+                )
+            }
+        ) { request ->
+            if (request.url.encodedPath == "/api/search/suggestion/") suggestionPage()
+            else error("unexpected ${request.url}")
+        }
+        val p1 = repo.search("凡人仙葫", 1)
+        assertEquals(
+            listOf("0", "1", "2", "11", "19", "90", "301", "303"),
+            p1.items.map { it.id }
+        )
+    }
+
+    @Test fun searchOrdersAliasResultsAndSeasonsDeterministically() {
+        val repo = repository(
+            appSearch = {
+                appSearchPageJson(
+                    false, 4, "sid_alias_order", "4",
+                    appSearchRow("11", "凡人仙葫十一季"),
+                    appSearchRow("1", "凡人仙葫第一季"),
+                    appSearchRow("2", "凡人仙葫第二季"),
+                    appSearchRow("0", "凡人仙葫"),
+                )
+            }
+        ) { request ->
+            if (request.url.encodedPath == "/api/search/suggestion/") suggestionPage()
+            else error("unexpected ${request.url}")
+        }
+        val alias = repo.search("凡人葫芦", 1)
+        assertEquals(listOf("0", "1", "2", "11"), alias.items.map { it.id })
+
+        val seasons = repo.seasons(Series("1", "凡人仙葫第一季"))
+        assertEquals(listOf("0", "1", "2", "11"), seasons.map { it.series.id })
+    }
 }
