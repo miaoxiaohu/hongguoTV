@@ -2248,4 +2248,107 @@ class ContentRepositoryTest {
         assertEquals(listOf(0, 20, 40), offsetsAsked)
         assertEquals(listOf(1, 2, 11, 19), seasons.map { it.season })
     }
+
+    @Test fun appSearchRotatesIdentityWhenFirstIdentityGetsEmptyAnswer() {
+        var registerCalls = 0
+        val seenDevices = mutableListOf<String>()
+        val repo = repository(
+            clock = { 1_793_148_800_000L },
+            register = {
+                registerCalls++
+                val id = if (registerCalls == 1) "1001" else "1002"
+                """{"server_time":1793148800,"device_id":$id,"install_id":$id,"new_user":1,"device_id_str":"$id","install_id_str":"$id","device_token":"T$id"}"""
+            },
+            appSearch = { request ->
+                val dev = request.url.queryParameter("device_id").orEmpty()
+                seenDevices += dev
+                if (dev == "1001") "" else appSearchPageJson(false, 1, "sid_rot", "1", appSearchRow("1", "凡人仙葫第一季"))
+            }
+        ) { request ->
+            when (request.url.encodedPath) {
+                "/api/search/suggestion/" -> suggestionPage()
+                else -> error("should not fall back to web search after identity rotation: ${request.url}")
+            }
+        }
+        val p1 = repo.search("凡人仙葫", 1)
+        assertEquals(2, registerCalls)
+        assertTrue(seenDevices.contains("1001"))
+        assertTrue(seenDevices.contains("1002"))
+        assertEquals(1, p1.items.size)
+        assertEquals("1", p1.items.first().id)
+    }
+
+    @Test fun searchCacheSeparatesFullKeywordAndFetchDepth() {
+        val prefix30 = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十"
+        assertEquals(30, prefix30.length)
+        val repo = repository(
+            appSearch = { request ->
+                val offset = request.url.queryParameter("offset")?.toInt() ?: 0
+                when (offset) {
+                    0 -> {
+                        val cells = (1..20).map { appSearchRow(it.toString(), "凡人仙葫第${it}季") }.toTypedArray()
+                        appSearchPageJson(true, 20, "sid_c", "20", *cells)
+                    }
+                    20 -> {
+                        val cells = (21..35).map { appSearchRow(it.toString(), "凡人仙葫第${it}季") }.toTypedArray()
+                        appSearchPageJson(false, 35, "sid_c", "35", *cells)
+                    }
+                    else -> error("unexpected offset $offset")
+                }
+            }
+        ) { request ->
+            when (request.url.encodedPath) {
+                "/api/search/suggestion/" -> suggestionPage()
+                else -> error("unexpected ${request.url}")
+            }
+        }
+        // 1) 超 30 字但前 30 字相同的两个查询不互相串缓存
+        val longA = repo.search("${prefix30}甲", 1)
+        assertEquals(30, longA.items.size)
+        val longBPage2 = repo.search("${prefix30}乙", 2)
+        assertTrue("不同完整关键词不应命中前一个超长词的缓存", longBPage2.items.isEmpty())
+
+        // 2) 同一关键词在本地满页(maxPages=1)与本地空(多页)之间切换不互相串缓存
+        val shortLocal = CatalogueIndex(
+            (1..30).map { Series("local_$it", "凡人仙葫第${it}季") },
+            routes = List(30) { Route.REAL_DRAMA }
+        )
+        val shortP1 = repo.search("凡人仙葫", 1, ContentType.SHORT, shortLocal)
+        assertEquals(30, shortP1.items.size)
+        val comicP1 = repo.search("凡人仙葫", 1, ContentType.COMIC, shortLocal)
+        assertEquals(35, comicP1.totalHits)
+        val comicP2 = repo.search("凡人仙葫", 2, ContentType.COMIC, shortLocal)
+        assertEquals(5, comicP2.items.size)
+    }
+
+    @Test fun suggestionSearchRetriesOnceOnHttp503() {
+        var suggestionCalls = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            when (request.url.encodedPath) {
+                REGISTER_PATH -> Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("OK").body(REGISTERED.toResponseBody()).build()
+                APP_SEARCH_PATH -> Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("OK").body("".toResponseBody()).build()
+                "/api/search/result" -> Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(444).message("Blocked").body("".toResponseBody()).build()
+                "/api/search/suggestion/" -> {
+                    suggestionCalls++
+                    if (suggestionCalls == 1) {
+                        Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                            .code(503).message("Service Unavailable").body("signature_response_hook_unavailable".toResponseBody()).build()
+                    } else {
+                        Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                            .code(200).message("OK").body(suggestionPage(suggestionRow("77", "凡人仙葫第一季")).toResponseBody()).build()
+                    }
+                }
+                else -> error("unexpected ${request.url}")
+            }
+        }.build()
+        val repo = ContentRepository(client)
+        val p1 = repo.search("凡人仙葫", 1)
+        assertEquals(2, suggestionCalls)
+        assertEquals(1, p1.items.size)
+        assertEquals("77", p1.items.first().id)
+    }
 }

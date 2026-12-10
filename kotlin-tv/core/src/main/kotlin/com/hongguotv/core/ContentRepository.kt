@@ -353,19 +353,19 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
     private val searchCache=object: LinkedHashMap<String,CachedSearch>(16,0.75f,true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String,CachedSearch>?) = size > 8
     }
-    private fun cachedSiteRows(siteKeyword: String): List<Series> = synchronized(searchLock) {
-        val entry=searchCache[siteKeyword] ?: return emptyList()
+    private fun cachedSiteRows(cacheKey: String): List<Series> = synchronized(searchLock) {
+        val entry=searchCache[cacheKey] ?: return emptyList()
         if(clock()-entry.fetchedAt >= SEARCH_CACHE_TTL_MS) {
-            searchCache.remove(siteKeyword)
+            searchCache.remove(cacheKey)
             return emptyList()
         }
         entry.items
     }
-    private fun cacheSiteRows(siteKeyword: String, rows: List<Series>) = synchronized(searchLock) {
-        searchCache[siteKeyword]=CachedSearch(rows,clock())
+    private fun cacheSiteRows(cacheKey: String, rows: List<Series>) = synchronized(searchLock) {
+        searchCache[cacheKey]=CachedSearch(rows,clock())
     }
-    private fun clearCachedSiteRows(siteKeyword: String) = synchronized(searchLock) {
-        searchCache.remove(siteKeyword)
+    private fun clearCachedSiteRows(cacheKey: String) = synchronized(searchLock) {
+        searchCache.remove(cacheKey)
     }
 
     /**
@@ -666,14 +666,16 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         // 两条都问 —— 索引答不上来的时候，多半正是站上新剧还没被走查收进去的时候，
         // 而搜索结果那一条路对半截词是找不到它的（见 [siteRows]）。
         var serverProblem=ServerSearchProblem.NONE
+        val maxPages=if(localRows.size>=SEARCH_PAGE_SIZE) 1 else SITE_SEARCH_MAX_PAGES
+        val askSuggestion=localRows.isEmpty()
+        val cacheKey="$keyword|$maxPages|${if(askSuggestion) 1 else 0}"
         val serverRows=if(page==1) try {
-            val maxPages=if(localRows.size>=SEARCH_PAGE_SIZE) 1 else SITE_SEARCH_MAX_PAGES
-            siteRows(siteKeyword,keyword,truncated,localRows.isEmpty(),maxPages).also { cacheSiteRows(siteKeyword,it) }
+            siteRows(siteKeyword,keyword,truncated,askSuggestion,maxPages).also { cacheSiteRows(cacheKey,it) }
         } catch(e: Exception) {
-            clearCachedSiteRows(siteKeyword)
+            clearCachedSiteRows(cacheKey)
             serverProblem=classifyServerFailure(e)
             emptyList()
-        } else cachedSiteRows(siteKeyword)
+        } else cachedSiteRows(cacheKey)
         // 分类过滤只在索引真能分类时才生效。索引里的每部剧都记着自己属于哪套目录，才谈得上
         // 「只看漫剧」；索引还欠着标签时（刚装上、或正在补建），硬过滤会把服务端的补位行全判成
         // 「不属于真人剧」而丢掉，搜什么都不出东西 —— 一个看起来生效、实际把人全筛没了的开关，
@@ -814,24 +816,33 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
     /**
      * 走站方 App v5 签名剧集搜索接口拉取一页（每页 20 部剧）。
      *
-     * 设备注册不可用或全部 host 空答/失败时返回 null，交由调用方无缝降级到官网接口。
+     * 所有 host 都返回空答/非预期响应（可能是当前匿名身份在有效期内提前被软封）时，
+     * 按与 [streamDoors] 相同的冷却规则轮换一次身份再试一轮；遇到断网等不可通过换号恢复的异常则直接返回 null。
+     * 设备注册不可用或仍无有效响应时返回 null，交由调用方无缝降级到官网接口。
      */
     private fun appSearchPage(keyword: String, offset: Int = 0, searchId: String = "", passback: String = ""): AppSearchPage? {
-        val identity = try { playbackIdentity() }
-        catch (e: CancelledException) { throw e }
-        catch (_: Exception) { return null }
         val hosts = PlaybackProfiles.active.v5.tabGate.hosts
-        for (host in hosts) {
-            val text = try {
-                addressLookup { client ->
-                    V5Playback.searchTab(client, identity, keyword, offset, searchId, passback, clock(), host)
+        for (round in 0 until PLAYBACK_IDENTITY_ROUNDS) {
+            val identity = try { playbackIdentity() }
+            catch (e: CancelledException) { throw e }
+            catch (_: Exception) { return null }
+            var sawEmptyOrRejected = false
+            for (host in hosts) {
+                val text = try {
+                    addressLookup { client ->
+                        V5Playback.searchTab(client, identity, keyword, offset, searchId, passback, clock(), host)
+                    }
+                } catch (e: CancelledException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (fallbackCannotHelp(e)) return null
+                    continue
                 }
-            } catch (e: CancelledException) {
-                throw e
-            } catch (_: Exception) {
-                ""
+                parseAppSearchPage(text, fallbackOffset = offset)?.let { return it }
+                sawEmptyOrRejected = true
             }
-            parseAppSearchPage(text, fallbackOffset = offset)?.let { return it }
+            if (round == 0 && sawEmptyOrRejected && rotatePlaybackIdentity(clock())) continue
+            break
         }
         return null
     }
@@ -955,7 +966,17 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      * 站方给同一部剧的两个条目里，有一个是死的（见 docs/research/2026-10-23-hongguo-search-api.md）。
      */
     private fun suggestionSearch(keyword: String): List<Series> {
-        val body=text("$site/api/search/suggestion/?query=${Signer.encode(keyword)}")
+        val url="$site/api/search/suggestion/?query=${Signer.encode(keyword)}"
+        val body=try {
+            text(url)
+        } catch(e: HttpStatusException) {
+            if(e.code != 503) throw e
+            try { Thread.sleep(SUGGESTION_RETRY_DELAY_MS) } catch(_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw CancelledException()
+            }
+            text(url)
+        }
         val rows=JSONObject(body).optJSONArray("suggestionList") ?: throw SearchShapeChangedException()
         return valid(rows.objects()
             .filter { it.optString("word_type")=="short_play_name" }
@@ -2230,6 +2251,7 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         private const val SITE_SEARCH_FUZZY_PAGES = 4
         private const val SEASONS_MAX_PAGES = 8
         private const val SEARCH_CACHE_TTL_MS = 5 * 60_000L
+        private const val SUGGESTION_RETRY_DELAY_MS = 200L
         fun extractRouter(html: String): JSONObject {
             val marker=html.indexOf("_ROUTER_DATA"); if(marker<0) throw IOException("页面没有内容数据")
             val first=html.indexOf('{',marker); if(first<0) throw IOException("页面数据格式错误")
