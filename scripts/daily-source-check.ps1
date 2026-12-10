@@ -27,12 +27,75 @@ param(
   # 显式要推 Bark 才推；默认不推（2026-11-04 起按用户要求停用推送）
   [switch]$Push,
   # 报告与日志目录，默认 <repo>\logs\source-check
-  [string]$ReportDir = ''
+  [string]$ReportDir = '',
+  # 跳过检测前的增量编译（调试用）
+  [switch]$SkipBuild
 )
 
 $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path -Parent $PSScriptRoot
+$kotlinDir = Join-Path $repo 'kotlin-tv'
+
+# 定时任务会话不一定带 PATH / JAVA_HOME；先查环境变量，再扫描常见本机 JDK 目录。
+function Resolve-JavaHome {
+  $candidates = @()
+  if ($env:JAVA_HOME) { $candidates += $env:JAVA_HOME }
+  foreach ($scope in @('Machine', 'User')) {
+    $v = [System.Environment]::GetEnvironmentVariable('JAVA_HOME', $scope)
+    if ($v) { $candidates += $v }
+  }
+  $searchGlobs = @(
+    'D:\programs\jdk*',
+    'C:\Program Files\Java\jdk*',
+    'C:\Program Files\Eclipse Adoptium\jdk*',
+    'C:\Program Files\Microsoft\jdk*',
+    'C:\Program Files\Android\Android Studio\jbr'
+  )
+  foreach ($glob in $searchGlobs) {
+    $dirs = Get-ChildItem -Path $glob -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+    foreach ($d in $dirs) { $candidates += $d.FullName }
+  }
+  foreach ($dir in ($candidates | Select-Object -Unique)) {
+    if ($dir -and (Test-Path (Join-Path $dir 'bin\java.exe'))) {
+      return $dir
+    }
+  }
+  return $null
+}
+
+if (-not (Get-Command java -ErrorAction SilentlyContinue)) {
+  $jdk = Resolve-JavaHome
+  if ($jdk) {
+    $env:JAVA_HOME = $jdk
+    $env:Path = (Join-Path $jdk 'bin') + ';' + $env:Path
+  }
+}
+
+if (-not (Get-Command java -ErrorAction SilentlyContinue)) {
+  Write-Error "找不到 java：未设置有效的 JAVA_HOME 且 PATH 中无 java.exe。请设置 JAVA_HOME 环境变量。"
+  exit 20
+}
+
+# 检测前增量编译探针，避免源码更新后仍跑旧二进制；编译失败仅警告并沿用现有探针。
+if (-not $SkipBuild) {
+  $gradlew = Join-Path $kotlinDir 'gradlew.bat'
+  if (Test-Path $gradlew) {
+    Write-Host "[build] 增量编译 :core:installDist ..."
+    Push-Location $kotlinDir
+    try {
+      & $gradlew ':core:installDist' '--no-daemon' '--console=plain' 2>&1 | Out-Null
+      if ($LASTEXITCODE -ne 0) {
+        Write-Host "[warn] :core:installDist 编译失败（exit=$LASTEXITCODE），继续使用现有探针。"
+      }
+    } catch {
+      Write-Host "[warn] :core:installDist 调用异常（$($_.Exception.Message)），继续使用现有探针。"
+    } finally {
+      Pop-Location
+    }
+  }
+}
+
 $probe = Join-Path $repo 'kotlin-tv\core\build\install\core\bin\core.bat'
 if (-not (Test-Path $probe)) {
   $probe = Join-Path $repo 'kotlin-tv\core\build\install\core\bin\core'
@@ -44,16 +107,6 @@ if (-not (Test-Path $probe)) {
 
 if (-not $ReportDir) { $ReportDir = Join-Path $repo 'logs\source-check' }
 New-Item -ItemType Directory -Force -Path $ReportDir | Out-Null
-
-# 定时任务那个会话不一定带 PATH，探针是 gradle 生成的启动脚本，需要能找到 java。
-if (-not (Get-Command java -ErrorAction SilentlyContinue)) {
-  $jdk = [System.Environment]::GetEnvironmentVariable('JAVA_HOME', 'Machine')
-  if (-not $jdk) { $jdk = [System.Environment]::GetEnvironmentVariable('JAVA_HOME', 'User') }
-  if ($jdk -and (Test-Path (Join-Path $jdk 'bin\java.exe'))) {
-    $env:JAVA_HOME = $jdk
-    $env:Path = (Join-Path $jdk 'bin') + ';' + $env:Path
-  }
-}
 
 function Send-Bark {
   param([string]$Title, [string]$Body)
@@ -74,10 +127,20 @@ function Send-Bark {
   }
 }
 
+# 让 Gradle 生成的 core.bat 在失败时用 `exit %EXIT_CODE%` 把真实退出码传给 cmd.exe /c
+$env:CORE_EXIT_CONSOLE = '1'
+
 $results = @()
 foreach ($category in $Categories) {
   $outFile = Join-Path $ReportDir "$category.out.txt"
   $errFile = Join-Path $ReportDir "$category.err.txt"
+  $reportFile = Join-Path $ReportDir 'probe-report.txt'
+
+  # 先清理旧报告与旧日志，避免本次探针未生成报告时误读历史残留造成假阳性。
+  foreach ($stale in @($reportFile, $outFile, $errFile)) {
+    if (Test-Path $stale) { Remove-Item -Path $stale -Force -ErrorAction SilentlyContinue }
+  }
+
   $proc = Start-Process -FilePath 'cmd.exe' `
     -ArgumentList '/c', "`"$probe`"", "--play=$category" `
     -WorkingDirectory $ReportDir -NoNewWindow -PassThru `
@@ -99,9 +162,9 @@ foreach ($category in $Categories) {
     $exitCode = $proc.ExitCode
   } catch { $exitCode = $null }
   # 探针自己写的报告是 UTF-8；控制台重定向出来的是 GBK（按默认编码读，否则中文全是乱码）。
-  $reportFile = Join-Path $ReportDir 'probe-report.txt'
+  $reportGenerated = Test-Path $reportFile
   $text = ''
-  if (Test-Path $reportFile) {
+  if ($reportGenerated) {
     Copy-Item $reportFile (Join-Path $ReportDir "$category.report.txt") -Force
     $text = [string](Get-Content $reportFile -Raw -Encoding UTF8)
   } elseif (Test-Path $outFile) {
@@ -125,6 +188,12 @@ foreach ($category in $Categories) {
       Select-Object -Last 5) -join ' | '
     if ($tail.Length -gt 300) { $tail = $tail.Substring($tail.Length - 300) }
     $reason = "探针异常退出（exit=$exitCode）：$tail"
+  } elseif (-not $reportGenerated -and $succeeded -lt 0) {
+    $tail = (($errText + "`n" + $text) -split "`r?`n" |
+      Where-Object { $_.Trim() -and $_ -notmatch '^streamUrl=' } |
+      Select-Object -Last 5) -join ' | '
+    if ($tail.Length -gt 300) { $tail = $tail.Substring($tail.Length - 300) }
+    $reason = if ($tail) { "探针未生成报告：$tail" } else { '探针未生成报告且无有效输出' }
   } elseif ($failed -gt 0) {
     $reason = "有 $failed 集解析/播放失败"
   } elseif ($succeeded -lt 0) {
