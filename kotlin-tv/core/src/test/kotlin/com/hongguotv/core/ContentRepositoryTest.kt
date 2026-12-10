@@ -51,6 +51,8 @@ class ContentRepositoryTest {
     private val V5_PATH = "/novel/player/multi_video_model/player/v1"
     /** The registration the playback identity comes from. */
     private val REGISTER_PATH = "/service/2/device_register/"
+    /** App v5 剧集搜索接口（默认在旧单测里空答，以覆盖官网降级路径；另有专项测试）。 */
+    private val APP_SEARCH_PATH = "/reading/bookapi/search/tab/v/"
     /** The public player page, the last of the three doors. */
     private val PUBLIC_PATH = "/player/456/123"
 
@@ -1115,6 +1117,7 @@ class ContentRepositoryTest {
         playback: String = REFUSED,
         tab: String = "",
         register: (Request) -> String = { REGISTERED },
+        appSearch: (Request) -> String = { "" },
         respond: (Request) -> String
     ) = ContentRepository(
         OkHttpClient.Builder().addInterceptor { chain ->
@@ -1123,6 +1126,7 @@ class ContentRepositoryTest {
                 REGISTER_PATH -> register(request)
                 PLAYBACK_PATH -> playback
                 TAB_PATH -> tab
+                APP_SEARCH_PATH -> appSearch(request)
                 else -> respond(request)
             }
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
@@ -2129,5 +2133,119 @@ class ContentRepositoryTest {
         assertEquals(listOf(1),localPages)
         assertEquals(31,filled.totalHits)
         assertTrue(filled.hasMore)
+    }
+
+    private fun appSearchRow(id: String, title: String, episodes: Int = 60, tags: String = "[{\"name\":\"玄幻\"},{\"name\":\"修仙\"}]") =
+        """{"book_id":"$id","video_data":[{"series_id":"$id","title":"$title","episode_cnt":$episodes,"cover":"https://example.com/$id.jpg","category_schema":${JSONObject.quote(tags)},"video_detail":{"series_id_str":"$id","series_title":"$title","series_intro":"简介$id","episode_cnt":$episodes,"episode_right_text":"全${episodes}集","series_cover":"https://example.com/$id.jpg"}}]}"""
+
+    private fun appSearchPageJson(
+        hasMore: Boolean,
+        nextOffset: Int,
+        searchId: String = "sid_1",
+        passback: String = nextOffset.toString(),
+        vararg cells: String,
+    ) = """{"code":0,"message":"SUCCESS","search_tabs":[{"tab_type":29,"title":"剧集","has_more":$hasMore,"search_id":"$searchId","passback":"$passback","next_offset":$nextOffset,"data":[${cells.joinToString(",")}]}]}"""
+
+    @Test fun searchUsesAppV5EndpointAndPagesWithCursorAndCache() {
+        val offsetsAsked = mutableListOf<Int>()
+        val repo = repository(
+            appSearch = { request ->
+                val offset = request.url.queryParameter("offset")?.toInt() ?: 0
+                offsetsAsked += offset
+                when (offset) {
+                    0 -> {
+                        val cells = (1..20).map { appSearchRow(it.toString(), "凡人仙葫第${it}季") }.toTypedArray()
+                        appSearchPageJson(true, 20, "sid_v5", "20", *cells)
+                    }
+                    20 -> {
+                        assertEquals("sid_v5", request.url.queryParameter("search_id"))
+                        assertEquals("20", request.url.queryParameter("passback"))
+                        val cells = (21..35).map { appSearchRow(it.toString(), "凡人仙葫第${it}季") }.toTypedArray()
+                        appSearchPageJson(false, 35, "sid_v5", "35", *cells)
+                    }
+                    else -> error("unexpected offset $offset")
+                }
+            }
+        ) { request ->
+            when (request.url.encodedPath) {
+                "/api/search/suggestion/" -> suggestionPage()
+                else -> error("should not fall back to web search: ${request.url}")
+            }
+        }
+        val p1 = repo.search("凡人仙葫", 1)
+        assertEquals(listOf(0, 20), offsetsAsked)
+        assertEquals(30, p1.items.size)
+        assertEquals(35, p1.totalHits)
+        assertEquals(35, p1.matchedCount)
+        assertTrue(p1.hasMore)
+        assertEquals("玄幻 · 修仙", p1.items.first().tags)
+
+        offsetsAsked.clear()
+        val p2 = repo.search("凡人仙葫", 2)
+        assertTrue("第 2 页应命中缓存不再发请求", offsetsAsked.isEmpty())
+        assertEquals(5, p2.items.size)
+        assertFalse(p2.hasMore)
+        assertEquals("31", p2.items.first().id)
+    }
+
+    @Test fun searchPagesAliasQueryViaAppV5MultiSeasonClusterWhenSuggestionFails() {
+        val offsetsAsked = mutableListOf<Int>()
+        val repo = repository(
+            appSearch = { request ->
+                val offset = request.url.queryParameter("offset")?.toInt() ?: 0
+                offsetsAsked += offset
+                when (offset) {
+                    0 -> {
+                        val cells = (1..20).map { appSearchRow(it.toString(), "凡人仙葫第${it}季") }.toTypedArray()
+                        appSearchPageJson(true, 20, "sid_alias", "20", *cells)
+                    }
+                    20 -> {
+                        val cells = (21..40).map { appSearchRow(it.toString(), "凡人仙葫第${it}季") }.toTypedArray()
+                        appSearchPageJson(true, 40, "sid_alias", "40", *cells)
+                    }
+                    else -> error("alias search should cap at 2 app pages, got offset=$offset")
+                }
+            }
+        ) { request ->
+            if (request.url.encodedPath == "/api/search/suggestion/") throw IOException("503")
+            error("unexpected ${request.url}")
+        }
+        val p1 = repo.search("凡人葫芦", 1)
+        assertEquals(listOf(0, 20), offsetsAsked)
+        assertEquals(30, p1.items.size)
+        assertEquals(40, p1.totalHits)
+        assertTrue(p1.hasMore)
+    }
+
+    @Test fun seasonsUsesAppV5SearchAndMergesLocal() {
+        val offsetsAsked = mutableListOf<Int>()
+        val repo = repository(
+            appSearch = { request ->
+                val offset = request.url.queryParameter("offset")?.toInt() ?: 0
+                offsetsAsked += offset
+                when (offset) {
+                    0 -> appSearchPageJson(true, 20, "sid_s", "20",
+                        appSearchRow("1", "凡人仙葫第一季"),
+                        appSearchRow("11", "凡人仙葫十一季"),
+                    )
+                    20 -> appSearchPageJson(true, 40, "sid_s", "40",
+                        appSearchRow("19", "凡人仙葫十九季（灵葫仙缘）"),
+                    )
+                    40 -> appSearchPageJson(true, 60, "sid_s", "60",
+                        appSearchRow("99", "无关热门剧"),
+                    )
+                    else -> error("should stop before offset $offset")
+                }
+            }
+        ) { request ->
+            when (request.url.encodedPath) {
+                "/api/search/suggestion/" -> suggestionPage()
+                else -> error("should not fall back to web search: ${request.url}")
+            }
+        }
+        val local = CatalogueIndex(listOf(Series("2", "凡人仙葫第二季")))
+        val seasons = repo.seasons(Series("1", "凡人仙葫第一季"), local)
+        assertEquals(listOf(0, 20, 40), offsetsAsked)
+        assertEquals(listOf(1, 2, 11, 19), seasons.map { it.season })
     }
 }
