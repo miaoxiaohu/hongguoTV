@@ -153,4 +153,53 @@ internal object V5Playback {
             response.body?.string() ?: ""
         }
     }
+
+    /**
+     * 站方 App 剧集搜索接口（`/reading/bookapi/search/tab/v/`，v5 签名）。
+     *
+     * 2026-12-10 起官网 `/api/search/result` 接入风控签名（`msToken` + `a_bogus`），
+     * 裸请求大部分被拦成 HTTP 444（`X-TT-System-Error: 3`），导致搜索退化成仅靠
+     * `/api/search/suggestion/` 的 10 条结果。App 端 v5 签名接口走 `tab_type=29`（剧集专用页签），
+     * 每页返回 20 部剧且支持游标（`search_id` / `passback` / `offset`）稳定翻页。
+     */
+    fun searchTab(
+        client: OkHttpClient,
+        identity: PlaybackIdentity,
+        query: String,
+        offset: Int,
+        searchId: String,
+        passback: String,
+        now: Long,
+        host: String,
+        tabType: Int = 29,
+        count: Int = 20,
+    ): String {
+        val profile = PlaybackProfiles.active
+        val gate = profile.v5.tabGate
+        val values = profile.deviceQuery(identityValues(identity), withRomVersion = true)
+        values["query"] = query
+        values["count"] = count.toString()
+        values["offset"] = offset.coerceAtLeast(0).toString()
+        values["tab_type"] = tabType.toString()
+        values["bookshelf_search_plan"] = "4"
+        values["use_correct"] = "true"
+        values["user_is_login"] = "0"
+        if (searchId.isNotEmpty()) values["search_id"] = searchId
+        if (passback.isNotEmpty()) values["passback"] = passback
+        val base = "https://$host/reading/bookapi/search/tab/v/"
+        val signed = signer.signPlayback(base, values, ByteArray(0), now, profile)
+        val request = Request.Builder().url(signed.url).get()
+            .header("User-Agent", gate.userAgent)
+            .header("Accept", "application/json; charset=utf-8")
+            .header("Accept-Language", "zh-CN,zh;q=0.9")
+        for ((k, v) in signed.headers) request.header(k, v)
+        request.removeHeader("x-ss-stub")
+        request.removeHeader("Content-Type")
+        request.removeHeader("Content-Encoding")
+        val transport = client.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
+        return RequestScope.execute(transport.newCall(request.build())) { response ->
+            if (!response.isSuccessful) throw HttpStatusException(response.code)
+            response.body?.string() ?: ""
+        }
+    }
 }

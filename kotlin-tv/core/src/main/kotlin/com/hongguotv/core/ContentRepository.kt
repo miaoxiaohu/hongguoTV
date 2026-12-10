@@ -734,6 +734,112 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         else -> ServerSearchProblem.UNAVAILABLE
     }
     private data class SiteSearchPage(val items: List<Series>, val hasMore: Boolean)
+    private data class AppSearchPage(
+        val items: List<Series>,
+        val hasMore: Boolean,
+        val searchId: String,
+        val passback: String,
+        val nextOffset: Int,
+    )
+
+    private fun parseCategorySchemaTags(raw: String): String {
+        if (raw.isBlank()) return ""
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return ""
+        return (0 until minOf(array.length(), 5))
+            .mapNotNull { array.optJSONObject(it)?.str("name")?.takeIf { n -> n.isNotEmpty() } }
+            .joinToString(" · ")
+    }
+
+    private fun appSearchCard(cell: JSONObject, video: JSONObject): Series {
+        val detail = video.optJSONObject("video_detail")
+        val id = video.str("series_id")
+            .ifEmpty { detail?.str("series_id_str").orEmpty() }
+            .ifEmpty { cell.str("book_id") }
+        val title = detail?.str("series_title").orEmpty()
+            .ifEmpty { video.str("title") }
+            .ifEmpty { cell.str("cell_name") }
+        val cover = cleanUrl(
+            video.str("cover")
+                .ifEmpty { detail?.str("series_cover").orEmpty() }
+                .ifEmpty { video.str("cover_url") }
+        )
+        val intro = detail?.str("series_intro").orEmpty().ifEmpty { video.str("video_desc") }
+        val count = video.optInt("episode_cnt", detail?.optInt("episode_cnt", 0) ?: 0)
+        val badge = detail?.str("episode_right_text").orEmpty()
+            .ifEmpty { if (count > 0) "全 ${count} 集" else "" }
+        val tags = parseCategorySchemaTags(
+            video.str("category_schema").ifEmpty { detail?.str("category_schema").orEmpty() }
+        )
+        return Series(id, title, cover, intro, badge, tags)
+    }
+
+    private fun parseAppSearchPage(text: String, tabType: Int = APP_SEARCH_DRAMA_TAB, fallbackOffset: Int = 0): AppSearchPage? {
+        if (text.isBlank()) return null
+        val root = runCatching { JSONObject(text) }.getOrNull() ?: return null
+        val hasCode = root.has("code") || root.has("Code")
+        if (hasCode) {
+            val code = if (root.has("code")) root.optInt("code", -1) else root.optInt("Code", -1)
+            if (code != 0) return null
+        }
+        val tabs = root.optJSONArray("search_tabs")
+            ?: root.optJSONObject("data")?.optJSONArray("search_tabs")
+            ?: return null
+        val tab = tabs.objects().firstOrNull { it.optInt("tab_type", -1) == tabType } ?: return null
+        val cells = tab.optJSONArray("data") ?: JSONArray()
+        val rawItems = mutableListOf<Series>()
+        for (cell in cells.objects()) {
+            val videos = cell.optJSONArray("video_data")
+            if (videos != null && videos.length() > 0) {
+                for (v in videos.objects()) rawItems += appSearchCard(cell, v)
+                continue
+            }
+            val lynxRaw = cell.str("lynx_data")
+            if (lynxRaw.isNotEmpty()) {
+                val lynx = runCatching { JSONObject(lynxRaw) }.getOrNull()
+                val subCells = lynx?.optJSONArray("cell_data")?.objects().orEmpty()
+                for (sub in subCells) {
+                    val subVideos = sub.optJSONArray("video_data")?.objects().orEmpty()
+                    for (v in subVideos) rawItems += appSearchCard(sub, v)
+                }
+            }
+        }
+        val items = valid(rawItems)
+        val hasMore = tab.optBoolean("has_more", false) && items.isNotEmpty()
+        val searchId = tab.str("search_id")
+        val passback = tab.str("passback")
+        val nextOffset = tab.optInt("next_offset", fallbackOffset + cells.length())
+        return AppSearchPage(items, hasMore, searchId, passback, nextOffset)
+    }
+
+    /**
+     * 走站方 App v5 签名剧集搜索接口拉取一页（每页 20 部剧）。
+     *
+     * 设备注册不可用或全部 host 空答/失败时返回 null，交由调用方无缝降级到官网接口。
+     */
+    private fun appSearchPage(keyword: String, offset: Int = 0, searchId: String = "", passback: String = ""): AppSearchPage? {
+        val identity = try { playbackIdentity() }
+        catch (e: CancelledException) { throw e }
+        catch (_: Exception) { return null }
+        val hosts = PlaybackProfiles.active.v5.tabGate.hosts
+        for (host in hosts) {
+            val text = try {
+                addressLookup { client ->
+                    V5Playback.searchTab(client, identity, keyword, offset, searchId, passback, clock(), host)
+                }
+            } catch (e: CancelledException) {
+                throw e
+            } catch (_: Exception) {
+                ""
+            }
+            parseAppSearchPage(text, fallbackOffset = offset)?.let { return it }
+        }
+        return null
+    }
+
+    private fun hasMultiSeasonCluster(items: List<Series>): Boolean =
+        items.groupingBy { normalizeForSearch(seriesBaseTitle(it.title)) }
+            .eachCount()
+            .any { (base, count) -> base.isNotEmpty() && count >= 3 }
 
     /**
      * 站方搜索的一页（每页 10 条）。
@@ -775,9 +881,42 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         var failure: Exception?=null
         // 「答了」和「答回几行」是两件事：站方对一个没有的剧回一个空列表，那是答案，不是故障。
         var answered=false
+        var suggestionRows=emptyList<Series>()
+        // 2026-12-10 起官网 /api/search/result 接入风控网关（无 a_bogus 回 HTTP 444），
+        // 优先走 App v5 签名剧集搜索（每页 20 部，稳定翻页），失败时自动降级到官网接口。
+        val appPage1=appSearchPage(rawKeyword)
+        if(appPage1!=null) {
+            rows+=appPage1.items
+            answered=true
+            if(askSuggestion) {
+                try { suggestionRows=suggestionSearch(keyword); rows+=suggestionRows }
+                catch(e: CancelledException) { throw e }
+                catch(_: Exception) { }
+            }
+            if(appPage1.hasMore && maxPages>1) {
+                val hasLiteralHits=appPage1.items.any { answers(it.title,rawKeyword,truncated) }
+                val hasSuggestionHits=suggestionRows.isNotEmpty()
+                val hasCluster=hasMultiSeasonCluster(appPage1.items)
+                val seenResultIds=appPage1.items.mapTo(HashSet()) { it.id }
+                val limit=when {
+                    hasLiteralHits -> minOf(maxPages,APP_SEARCH_MAX_PAGES)
+                    hasSuggestionHits || hasCluster -> minOf(maxPages,APP_SEARCH_FUZZY_PAGES)
+                    else -> 1
+                }
+                var cur: AppSearchPage = appPage1
+                for(p in 2..limit) {
+                    val next=appSearchPage(rawKeyword,cur.nextOffset,cur.searchId,cur.passback) ?: break
+                    val fresh=next.items.filter { seenResultIds.add(it.id) }
+                    rows+=next.items
+                    cur=next
+                    if(!next.hasMore || fresh.isEmpty()) break
+                    if(hasLiteralHits && next.items.none { answers(it.title,rawKeyword,truncated) }) break
+                }
+            }
+            return rows.distinctBy { it.id }
+        }
         var page1: SiteSearchPage?=null
         try { page1=publicSearchPage(keyword,1); rows+=page1.items; answered=true } catch(e: Exception) { failure=e }
-        var suggestionRows=emptyList<Series>()
         if(askSuggestion) {
             try { suggestionRows=suggestionSearch(keyword); rows+=suggestionRows; answered=true } catch(e: Exception) { if(failure==null) failure=e }
         }
@@ -926,15 +1065,29 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         val collected=mutableListOf<Series>()
         if(local!=null) runCatching { collected+=local.search(base,200) }
         val seenSiteIds=HashSet<String>()
-        for(p in 1..SEASONS_MAX_PAGES) {
-            val page=try { publicSearchPage(siteKeyword,p) }
-            catch(e: CancelledException) { throw e }
-            catch(_: Exception) { break }
-            val fresh=page.items.filter { seenSiteIds.add(it.id) }
-            collected+=fresh
-            if(!page.hasMore || fresh.isEmpty()) break
-            val hasRelevant=page.items.any { mentions(it.title,base) || normalizeForSearch(seriesBaseTitle(it.title))==normalizedBase }
-            if(!hasRelevant) break
+        var appPage=appSearchPage(base)
+        if(appPage!=null) {
+            var p=1
+            while(appPage!=null) {
+                val current=appPage
+                val fresh=current.items.filter { seenSiteIds.add(it.id) }
+                collected+=fresh
+                val hasRelevant=current.items.any { mentions(it.title,base) || normalizeForSearch(seriesBaseTitle(it.title))==normalizedBase }
+                if(!current.hasMore || fresh.isEmpty() || !hasRelevant || p>=SEASONS_APP_MAX_PAGES) break
+                p++
+                appPage=appSearchPage(base,current.nextOffset,current.searchId,current.passback)
+            }
+        } else {
+            for(p in 1..SEASONS_MAX_PAGES) {
+                val page=try { publicSearchPage(siteKeyword,p) }
+                catch(e: CancelledException) { throw e }
+                catch(_: Exception) { break }
+                val fresh=page.items.filter { seenSiteIds.add(it.id) }
+                collected+=fresh
+                if(!page.hasMore || fresh.isEmpty()) break
+                val hasRelevant=page.items.any { mentions(it.title,base) || normalizeForSearch(seriesBaseTitle(it.title))==normalizedBase }
+                if(!hasRelevant) break
+            }
         }
         runCatching { collected+=suggestionSearch(siteKeyword) }
         return collected
@@ -2069,6 +2222,10 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
          * cap came up empty for a search that plainly had more.
          */
         const val SEARCH_LOCAL_LIMIT = 5000
+        private const val APP_SEARCH_DRAMA_TAB = 29
+        private const val APP_SEARCH_MAX_PAGES = 3
+        private const val APP_SEARCH_FUZZY_PAGES = 2
+        private const val SEASONS_APP_MAX_PAGES = 4
         private const val SITE_SEARCH_MAX_PAGES = 5
         private const val SITE_SEARCH_FUZZY_PAGES = 4
         private const val SEASONS_MAX_PAGES = 8

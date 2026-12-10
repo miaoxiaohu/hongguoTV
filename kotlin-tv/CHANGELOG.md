@@ -4,6 +4,15 @@
 
 电视「检查更新」弹窗里那句短说明，取自每份 `RELEASE_<版本>.md` 中 `<!-- notes -->` 与 `<!-- /notes -->` 之间的块，改文件别动标记。
 
+## 1.0.4 · 搜索切换至 App v5 签名接口（修复官网风控导致结果退化为 10 条）
+
+2026-12-11：2026-12-10 起站方官网 `/api/search/result` 接入风控签名校验（无 `msToken`/`a_bogus` 回 HTTP 444），导致搜索高频退化为仅靠联想建议的 10 条结果。这一版改为优先走站方 App v5 签名剧集搜索接口 `/reading/bookapi/search/tab/v/`（`tab_type=29`），每页 20 部剧且游标稳定翻页，官网保留为降级兜底。
+[完整说明](RELEASE_1.0.4.md)
+
+- **`V5Playback.searchTab()`**：复用匿名设备注册与 v5 签名链路直连 App 剧集搜索接口，支持 `search_id` / `passback` / `offset` 游标翻页。
+- **`ContentRepository.siteRows()` / `seasons()`**：优先走 App v5 搜索（主搜最多 3 页 60 条、同系列剧最多 4 页 80 条），补充多季聚类翻页判断（`suggestion` 偶发 503 时也能稳定续拉），App 接口不可用时自动降级官网路径。
+- 单测与探针：新增 3 组 App v5 搜索与同系列剧回归测试；`:core:test`、`:app:testDebugUnitTest`、`:app:lintRelease` 全绿；探针 `--search=凡人仙葫` 稳定 `total=60`（`matched=32`）、`--search=凡人葫芦` 稳定 `total=40`。
+
 ## 1.0.3 · 修复多季剧搜索结果与同系列剧季数不全
 
 2026-12-10：修复搜索「凡人葫芦」「凡人仙葫」等长系列多季剧时只出第 1 页 10 条、且详情页「同系列剧」漏掉无「第」季号或后置别名季数的问题。
