@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Typeface
 import android.text.TextUtils
@@ -37,6 +38,7 @@ class SeriesPreview(context: Context): LinearLayout(context) {
 }
 
 /** Bounded horizontal shelves with stable D-pad selection and per-row scroll positions. */
+@SuppressLint("ViewConstructor")
 class HomeScreen(
     context: Context,
     private val loadCover: (ImageView,String)->Unit,
