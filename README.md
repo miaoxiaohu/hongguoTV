@@ -2,7 +2,7 @@
 
 面向 Android TV 的非官方红果短剧 **Kotlin 原生独立客户端**（Android 原生 View + Media3）。安装单个 APK、联网即可使用，**无需部署 Node / Docker，也无需填写服务器地址**。
 
-**[下载最新正式版 APK (`kotlin-v1.0.6`)](https://github.com/miaoxiaohu/hongguoTV/releases/latest)** · [完整更新日志](kotlin-tv/CHANGELOG.md) · [原生版详细说明](kotlin-tv/README.md) · [自动更新与发版链路](kotlin-tv/AUTO_UPDATES.md)
+**[下载最新正式版 APK (`kotlin-v1.0.7`)](https://github.com/miaoxiaohu/hongguoTV/releases/latest)** · [完整更新日志](kotlin-tv/CHANGELOG.md) · [原生版详细说明](kotlin-tv/README.md) · [自动更新与发版链路](kotlin-tv/AUTO_UPDATES.md)
 
 ## 核心特性
 
@@ -18,7 +18,7 @@
 1. 前往 **[最新发布页](https://github.com/miaoxiaohu/hongguoTV/releases/latest)** 下载 `hongguotv-kotlin-*-android8.apk`（每个正式版本均由 GitHub Actions 自动签名构建，附带 APK、源码 ZIP、`update.json` 与 `SHA256SUMS`）。
 2. 通过 U 盘、局域网传输或 ADB 安装到电视：
    ```sh
-   adb install -r hongguotv-kotlin-1.0.6-android8.apk
+   adb install -r hongguotv-kotlin-1.0.7-android8.apk
    ```
 
 **安装注意：**
@@ -29,7 +29,8 @@
 
 | 版本 | 说明 |
 | :--- | :--- |
-| **kotlin-v1.0.6** | 搜索结果新增多季剧「保序聚集 + 季号升序」排列（第 1 季到最新季连续展示，搜具体季号保持目标季置顶），补齐「同系列剧」同季号稳定次序 |
+| **kotlin-v1.0.7** | App v5 搜索结果按 `video_category_type` / `ai_usage_type` 精准区分真人剧与漫剧/AI 漫剧，修复漫剧搜索混入真人剧的问题 |
+| kotlin-v1.0.6 | 搜索结果新增多季剧「保序聚集 + 季号升序」排列（第 1 季到最新季连续展示，搜具体季号保持目标季置顶），补齐「同系列剧」同季号稳定次序 |
 | kotlin-v1.0.5 | 搜索链路加固：App v5 搜索补齐匿名身份软封冷却换号重试、细化短缓存键隔离、官网联想接口 503 自动退避重试 |
 | kotlin-v1.0.4 | 搜索与「同系列剧」切换为优先走 App v5 签名剧集接口（每页 20 部剧、游标翻页），修复官网风控导致结果退化为 10 条的问题 |
 | kotlin-v1.0.3 | 多季剧按需多页搜索与缓存翻页，补全省略「第」与后置括号别名季号解析，合并本机索引查「同系列剧」 |

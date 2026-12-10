@@ -4,6 +4,14 @@
 
 电视「检查更新」弹窗里那句短说明，取自每份 `RELEASE_<版本>.md` 中 `<!-- notes -->` 与 `<!-- /notes -->` 之间的块，改文件别动标记。
 
+## 1.0.7 · App v5 搜索结果按真人剧 / 漫剧精准分类过滤
+
+2026-12-11：修复「漫剧」下搜出真人剧（以及真人剧搜出漫剧）的问题。解析 App v5 搜索卡片自带的 `video_category_type` / `ai_usage_type` 分类标记，目录外剧集与索引构建期间也可精准分流。
+[完整说明](RELEASE_1.0.7.md)
+
+- **`ContentRepository.appSearchCard()` / `search()`**：按 `video_category_type == "ai_video"` 或 `ai_usage_type > 0` 识别漫剧/AI 漫剧（`COMIC`）、其余识别真人剧（`SHORT`），优先本机索引路由、其次 App v5 标记过滤，官网降级无标记时仍放行。
+- 单测与验证：新增 `searchFiltersAppV5ResultsByContentType`；`:core:test`、`:core:installDist`、`:app:testDebugUnitTest`、`:app:lintRelease` 全绿；实网搜「凡人仙葫」「总裁」真人剧与漫剧完全分离。
+
 ## 1.0.6 · 搜索结果多季剧按季号顺序排列与同系列剧稳定排序
 
 2026-12-11：搜索结果新增「系列保序聚集 + 组内季号升序」排序，解决多季剧在搜索页跳季乱序的问题，并补齐「同系列剧」同季号多条目的稳定次序。

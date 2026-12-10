@@ -2135,8 +2135,17 @@ class ContentRepositoryTest {
         assertTrue(filled.hasMore)
     }
 
-    private fun appSearchRow(id: String, title: String, episodes: Int = 60, tags: String = "[{\"name\":\"玄幻\"},{\"name\":\"修仙\"}]") =
-        """{"book_id":"$id","video_data":[{"series_id":"$id","title":"$title","episode_cnt":$episodes,"cover":"https://example.com/$id.jpg","category_schema":${JSONObject.quote(tags)},"video_detail":{"series_id_str":"$id","series_title":"$title","series_intro":"简介$id","episode_cnt":$episodes,"episode_right_text":"全${episodes}集","series_cover":"https://example.com/$id.jpg"}}]}"""
+    private fun appSearchRow(
+        id: String,
+        title: String,
+        episodes: Int = 60,
+        tags: String = """[{"name":"玄幻"},{"name":"修仙"}]""",
+        aiUsageType: Int = 0,
+        videoCategoryType: String = "",
+    ): String {
+        val vctField = if (videoCategoryType.isNotEmpty()) ""","video_category_type":"$videoCategoryType"""" else ""
+        return """{"book_id":"$id","video_data":[{"series_id":"$id","title":"$title","episode_cnt":$episodes,"cover":"https://example.com/$id.jpg","category_schema":${JSONObject.quote(tags)},"video_detail":{"series_id_str":"$id","series_title":"$title","series_intro":"简介$id","episode_cnt":$episodes,"episode_right_text":"全${episodes}集","series_cover":"https://example.com/$id.jpg","ai_usage_type":$aiUsageType$vctField}}]}"""
+    }
 
     private fun appSearchPageJson(
         hasMore: Boolean,
@@ -2286,11 +2295,11 @@ class ContentRepositoryTest {
                 val offset = request.url.queryParameter("offset")?.toInt() ?: 0
                 when (offset) {
                     0 -> {
-                        val cells = (1..20).map { appSearchRow(it.toString(), "凡人仙葫第${it}季") }.toTypedArray()
+                        val cells = (1..20).map { appSearchRow(it.toString(), "凡人仙葫第${it}季", aiUsageType = 1) }.toTypedArray()
                         appSearchPageJson(true, 20, "sid_c", "20", *cells)
                     }
                     20 -> {
-                        val cells = (21..35).map { appSearchRow(it.toString(), "凡人仙葫第${it}季") }.toTypedArray()
+                        val cells = (21..35).map { appSearchRow(it.toString(), "凡人仙葫第${it}季", aiUsageType = 1) }.toTypedArray()
                         appSearchPageJson(false, 35, "sid_c", "35", *cells)
                     }
                     else -> error("unexpected offset $offset")
@@ -2303,9 +2312,9 @@ class ContentRepositoryTest {
             }
         }
         // 1) 超 30 字但前 30 字相同的两个查询不互相串缓存
-        val longA = repo.search("${prefix30}甲", 1)
+        val longA = repo.search("${prefix30}甲", 1, ContentType.COMIC)
         assertEquals(30, longA.items.size)
-        val longBPage2 = repo.search("${prefix30}乙", 2)
+        val longBPage2 = repo.search("${prefix30}乙", 2, ContentType.COMIC)
         assertTrue("不同完整关键词不应命中前一个超长词的缓存", longBPage2.items.isEmpty())
 
         // 2) 同一关键词在本地满页(maxPages=1)与本地空(多页)之间切换不互相串缓存
@@ -2398,5 +2407,28 @@ class ContentRepositoryTest {
 
         val seasons = repo.seasons(Series("1", "凡人仙葫第一季"))
         assertEquals(listOf("0", "1", "2", "11"), seasons.map { it.series.id })
+    }
+
+    @Test fun searchFiltersAppV5ResultsByContentType() {
+        val repo = repository(
+            appSearch = {
+                appSearchPageJson(
+                    false, 3, "sid_type", "3",
+                    appSearchRow("1", "总裁归来", aiUsageType = 0, videoCategoryType = ""),
+                    appSearchRow("2", "总裁仙葫", aiUsageType = 1, videoCategoryType = ""),
+                    appSearchRow("3", "总裁保镖", aiUsageType = 1, videoCategoryType = "ai_video"),
+                )
+            }
+        ) { request ->
+            if (request.url.encodedPath == "/api/search/suggestion/") suggestionPage()
+            else error("unexpected ${request.url}")
+        }
+        val comic = repo.search("总裁", 1, ContentType.COMIC)
+        assertEquals(listOf("2", "3"), comic.items.map { it.id })
+        assertEquals(2, comic.totalHits)
+
+        val shortDrama = repo.search("总裁", 1, ContentType.SHORT)
+        assertEquals(listOf("1"), shortDrama.items.map { it.id })
+        assertEquals(1, shortDrama.totalHits)
     }
 }

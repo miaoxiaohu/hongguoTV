@@ -386,6 +386,16 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
     private val searchCache=object: LinkedHashMap<String,CachedSearch>(16,0.75f,true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String,CachedSearch>?) = size > 8
     }
+    /** App v5 搜索卡片自带的真人剧/漫剧分类标记（video_category_type / ai_usage_type）。 */
+    private val appSearchTypes=object: LinkedHashMap<String,ContentType>(64,0.75f,true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String,ContentType>?) = size > 1024
+    }
+    private fun recordAppSearchType(id: String, type: ContentType) = synchronized(searchLock) {
+        appSearchTypes[id]=type
+    }
+    private fun cachedAppSearchType(id: String): ContentType? = synchronized(searchLock) {
+        appSearchTypes[id]
+    }
     private fun cachedSiteRows(cacheKey: String): List<Series> = synchronized(searchLock) {
         val entry=searchCache[cacheKey] ?: return emptyList()
         if(clock()-entry.fetchedAt >= SEARCH_CACHE_TTL_MS) {
@@ -720,7 +730,14 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         // 「不属于当前分类」筛掉，等于让这部剧从此搜不到 —— 恰恰是过滤最不该做的事。
         // 索引判不出来的行一律留下：分类过滤只筛索引能分类的行，判不出来的就别替它下结论。
         // （type 是非空的，所以这里没有 type==null 这一说；编译器本来就在报它恒为 false。）
-        val scoped = if(local?.labelled!=true) serverRows else serverRows.filter { row -> local.routeOf(row.id)?.let { it.type==type } ?: true }
+        // 分类过滤优先采用本机索引记下的目录归属；目录外（或索引尚未建完）的条目，若来自 App v5 搜索，
+        // 则按站方随卡片下发的 video_category_type / ai_usage_type 精准区分真人剧与漫剧；
+        // 仅当两侧都无分类信息时（例如降级到官网搜索的目录外剧集）才放行，避免误杀新剧。
+        val scoped = serverRows.filter { row ->
+            val knownType = (if (local?.labelled == true) local.routeOf(row.id)?.type else null)
+                ?: cachedAppSearchType(row.id)
+            knownType == null || knownType == type
+        }
         val known = localRows.mapTo(HashSet()) { it.id }
         val unseen = scoped.filterNot { it.id in known }
         // A local hit has to stay alone: 搜「雾锁情迷」finds exactly one show, and topping the page
@@ -811,6 +828,13 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         val tags = parseCategorySchemaTags(
             video.str("category_schema").ifEmpty { detail?.str("category_schema").orEmpty() }
         )
+        if (id.isNotEmpty() && detail != null) {
+            val inferred = if (
+                detail.str("video_category_type").equals("ai_video", ignoreCase = true) ||
+                detail.optInt("ai_usage_type", 0) > 0
+            ) ContentType.COMIC else ContentType.SHORT
+            recordAppSearchType(id, inferred)
+        }
         return Series(id, title, cover, intro, badge, tags)
     }
 
