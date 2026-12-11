@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//
-// 播放接口的真签名：551 Argus（protobuf -> Simon -> AES-CBC）与 Ladon（34 轮 ARX）。
-//
-// 移植自 N3urda/hongguoTV 的 kotlin-tv/core/src/main/kotlin/com/hongguotv/core/Argus.kt，
-// 它本身又是 ch6vip/fqapp 的 rust/src/sign/{argus,simon,ladon,gorgon,protobuf}.rs 的移植。
-// 三者都是 GPL-3.0-only，本仓库同样是 GPL-3.0，因此按许可证要求保留署名。
-// 出处已记入 kotlin-tv/NOTICE.md。
-//
-// 站方 2026-11-11 收紧了播放取址的签名校验：占位签名（be32/le32 时间戳的 base64）
-// 一律被软拦截成 HTTP 200 + 0 字节。真签名绑的是「最终 query 原文 + 实际发送的 body」，
-// 所以 query 的参数顺序与百分号编码都必须与上游一字不差。
+// x-argus / x-ladon / legacy x-gorgon Kotlin ports of fqapp
+// (github.com/ch6vip/fqapp) rust/src/sign/{argus,simon,ladon,gorgon,protobuf}.rs.
+// GPL-3.0-only, kept with attribution as required by the source license.
 package com.hongguotv.core
 
 import java.io.ByteArrayOutputStream

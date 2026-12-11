@@ -15,254 +15,655 @@ import android.view.View
 import android.widget.*
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
-import com.hongguotv.core.EpisodeTarget
-import com.hongguotv.core.PhoneSearchServer
-import com.hongguotv.core.LibraryTransferServer
 import com.hongguotv.core.BackupData
+import com.hongguotv.core.EpisodeTarget
+import com.hongguotv.core.LibraryTransferServer
+import com.hongguotv.core.PhoneSearchServer
 import java.net.Inet4Address
 import java.util.concurrent.Executors
 
 /** Native modal controls kept separate from catalog/player navigation. */
 class TvTools(private val activity: Activity) {
-    private val main=Handler(Looper.getMainLooper())
-    private val worker=Executors.newSingleThreadExecutor()
-    private var dialog: AlertDialog?=null
-    val showing: Boolean get()=dialog?.isShowing==true
-    // 手机输入会话归 PhoneSessionPolicy 管：会话的生命周期跟 App 走，不跟弹窗走。
-    private val sessions=PhoneSessionPolicy()
-    // 手机输入会话要用到的几样东西。退到后台时弹窗要收起来，会话得留着 —— 手机那边的提交
-    // 还要能送到电视；以前这里把会话一起关了，手机一点「发送到电视」就是「连接被拒绝」。
-    private var phoneUrl: String?=null
-    private var phoneDialog: AlertDialog?=null
-    private var phoneContent: LinearLayout?=null
-    private var phoneAnchor: View?=null
-    private var phoneSubmit: ((String)->Unit)?=null
-    private fun dp(value: Int)=(value*activity.resources.displayMetrics.density).toInt()
-    private fun label(value: String,size: Float=17f)=TextView(activity).apply { text=value; textSize=size; setTextColor(Color.WHITE); setPadding(dp(8),dp(4),dp(8),dp(4)) }
-    private fun column()=LinearLayout(activity).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(16),dp(4),dp(16),dp(8)) }
-    /**
-     * 弹窗被收起时**不许碰会话**。
-     * 以前这里 dismiss 会调 closeSession()：用户按「关闭」收二维码、或者开新弹窗把旧弹窗顶掉，
-     * 都会把手机输入的会话一起关掉 —— 手机上刚扫到的码当场作废。
-     * 更糟的是 onDismiss 是异步回调：开新码时，旧弹窗的 dismiss 可能在新会话挂上之后才回调，
-     * 把刚建好的会话又关掉（端口开着又马上没了）。
-     * 会话的关闭只有三处：提交过一次、会话过期换码、App 退出。
-     */
-    private fun open(next: AlertDialog,anchor: View?) {
-        dialog?.dismiss(); dialog=next
+    private val main = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor()
+    private var dialog: AlertDialog? = null
+    val showing: Boolean
+        get() = dialog?.isShowing == true
+
+    private var phone: java.io.Closeable? = null
+
+    private fun dp(value: Int) = (value * activity.resources.displayMetrics.density).toInt()
+
+    private fun label(value: String, size: Float = 17f) =
+        TextView(activity).apply {
+            text = value
+            textSize = size
+            setTextColor(TvStyle.text)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+
+    private fun column() =
+        LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(4), dp(16), dp(8))
+        }
+
+    private fun open(next: AlertDialog, anchor: View?) {
+        val previous = dialog
+        dialog = null
+        phone?.close()
+        phone = null
+        previous?.dismiss()
+        dialog = next
         next.setOnDismissListener {
-            if(dialog===next) dialog=null
-            if(anchor?.isAttachedToWindow==true) anchor.requestFocus()
+            if (dialog === next) {
+                phone?.close()
+                phone = null
+                dialog = null
+                if (anchor?.isAttachedToWindow == true) anchor.requestFocus()
+            }
         }
         next.show()
+        TvVisual.styleAlertDialog(next)
     }
-    /**
-     * 关掉当前弹窗。**手机输入的会话要留着**。
-     * 以前这里连会话一起关掉：电视一开始播放（releasePlayer / 换集）就调 close()，
-     * 用户手机里那个二维码当场作废 —— 扫完码还没来得及输剧名，端口就没了，
-     * 手机浏览器只能对着一个没人监听的地址转圈到超时。
-     * 会话的生命周期应该跟 App 走（退出 App 才结束），不该跟界面上的弹窗走。
-     */
-    private var destroyed=false
-    fun close() { dialog?.dismiss() }
-    fun destroy() { destroyed=true; close(); closeSession(); worker.shutdownNow() }
-    private fun closeSession() {
-        sessions.release()
-        phoneUrl=null; phoneDialog=null; phoneContent=null; phoneAnchor=null; phoneSubmit=null
+
+    internal fun dispatchPhoneKey(event: android.view.KeyEvent): Boolean {
+        val modal = dialog?.takeIf { it.isShowing } ?: return false
+        modal.dispatchKeyEvent(event)
+        return true
     }
-    /** 退到后台：把弹窗收起来，但手机输入的会话要留着。 */
-    fun background() { dialog?.dismiss() }
-    /** 回到前台：会话还在就把二维码重新摆出来，用户不用再扫一次。 */
-    fun foreground() {
-        val url=phoneUrl ?: return
-        if(dialog!=null && dialog!!.isShowing) return
-        if(phoneSubmit==null) return
-        val content=column()
-        val next=AlertDialog.Builder(activity).setTitle("手机输入剧名").setView(content).setNegativeButton("关闭",null).create()
-        phoneDialog=next; phoneContent=content
-        open(next,anchor=phoneAnchor)
-        renderPhoneCode(content,url)
+
+    fun close() {
+        dialog?.dismiss()
+        phone?.close()
+        phone = null
     }
-    private fun deliverPhoneQuery(query: String,from: PhoneSearchServer) {
-        val submit=phoneSubmit
-        // 旧会话提交的内容照样送到电视；但只有它是**当前**这张码时，才把屏幕上的码收掉。
-        // 否则一张早已被顶掉的码提交一次，会把用户手上正在用的新码一起关掉。
-        if(sessions.isCurrent(from)) {
-            val current=phoneDialog
-            closeSession()
-            current?.dismiss()
+
+    fun destroy() {
+        close()
+        worker.shutdownNow()
+    }
+
+    fun info(title: String, message: String, anchor: View?) =
+        open(
+            AlertDialog.Builder(activity)
+                .setTitle(title)
+                .setMessage(message)
+                .setPositiveButton("知道了", null)
+                .create(),
+            anchor,
+        )
+
+    fun confirm(title: String, message: String, anchor: View?, action: () -> Unit) {
+        val next =
+            AlertDialog.Builder(activity)
+                .setTitle(title)
+                .setMessage(message)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认") { _, _ -> action() }
+                .create()
+        open(next, anchor)
+        next.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus()
+    }
+
+    fun chooseForDeletion(title: String, labels: List<String>, anchor: View?, onChoice: (List<Int>) -> Unit) {
+        if (labels.isEmpty()) return
+        val checked = BooleanArray(labels.size)
+        lateinit var next: AlertDialog
+        fun updateButtons() {
+            next.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = checked.any { it }
+            next.getButton(AlertDialog.BUTTON_NEUTRAL).text = if (checked.all { it }) "取消全选" else "全选"
         }
-        submit?.invoke(query)
-    }
-    /**
-     * 会话到期：旧的二维码不能再用了，但**不能让用户自己重新去找按钮** ——
-     * 屏幕上立刻换一张新的，手机随时扫都有效。
-     * （服务端那边还会多留一段宽限期：手机扫到过期的码会看到一句中文提示，
-     *   而不是对着一个已经关掉的端口一直转圈。）
-     */
-    private fun expirePhoneSession() {
-        val anchor=phoneAnchor
-        val submit=phoneSubmit
-        val content=phoneContent
-        val current=phoneDialog
-        val address=phoneAddress()
-        closeSession()
-        if(content!=null) { content.removeAllViews(); content.addView(label("二维码已过期，正在生成新的…")) }
-        if(anchor==null || submit==null || address==null) return
-        if(current!=null && current.isShowing) {
-            phoneInput(anchor,submit)
-        } else {
-            // 电视在后台：不弹新窗口（免得在后台弹一个看不见的对话框），只把服务重建好，
-            // 等回到前台 foreground() 会把新的二维码摆出来。
-            phoneAnchor=anchor; phoneSubmit=submit
-            startPhoneSession(null,null,address)
-        }
-    }
-    fun info(title: String,message: String,anchor: View?) = open(AlertDialog.Builder(activity).setTitle(title).setMessage(message).setPositiveButton("知道了",null).create(),anchor)
-    fun confirm(title: String,message: String,anchor: View?,action: ()->Unit) {
-        val next=AlertDialog.Builder(activity).setTitle(title).setMessage(message).setNegativeButton("取消",null).setPositiveButton("确认") { _,_-> action() }.create()
-        open(next,anchor); next.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus()
-    }
-    fun choose(title: String,labels: List<String>,anchor: View?,onChoice: (Int)->Unit,extra: String?=null,onExtra: ()->Unit={}) {
-        val builder=AlertDialog.Builder(activity).setTitle(title).setItems(labels.toTypedArray()) { _,index-> onChoice(index) }.setNegativeButton("取消",null)
-        if(extra!=null) builder.setNeutralButton(extra) { _,_-> onExtra() }
-        val next=builder.create(); open(next,anchor); next.listView.requestFocus()
-    }
-    fun episodePicker(count: Int,current: Int,anchor: View?,select: (Int)->Unit) {
-        val content=column(); var digits=(current+1).toString(); var replace=true
-        val value=label(digits,28f).apply { gravity=Gravity.CENTER }; content.addView(value)
-        val error=label("定位到该集，再按确认播放",14f); content.addView(error)
-        fun digit(key: String) { digits=if(replace) key else (digits+key).take(6); replace=false; value.text=digits; error.text="定位到该集，再按确认播放" }
-        fun erase() { digits=if(replace) "" else digits.dropLast(1); replace=false; value.text=digits.ifEmpty { "—" } }
-        val buttons=mutableListOf<Button>()
-        listOf(listOf("1","2","3"),listOf("4","5","6"),listOf("7","8","9"),listOf("清空","0","退格")).forEach { keys ->
-            val row=LinearLayout(activity)
-            keys.forEach { key ->
-                val button=Button(activity).apply {
-                    id=View.generateViewId(); text=key; minHeight=dp(42)
-                    backgroundTintList=android.content.res.ColorStateList(arrayOf(intArrayOf(android.R.attr.state_focused),intArrayOf()),intArrayOf(Color.rgb(255,99,76),Color.rgb(31,36,47)))
-                    setOnClickListener { when(key) { "清空"->{ digits="";replace=false;value.text="—" }; "退格"->erase(); else->digit(key) } }
-                }
-                buttons+=button
-                row.addView(button,LinearLayout.LayoutParams(0,-2,1f))
+        next = AlertDialog.Builder(activity)
+            .setTitle(title)
+            .setMultiChoiceItems(labels.toTypedArray(), checked) { _, index, value ->
+                checked[index] = value
+                updateButtons()
             }
-            content.addView(row)
+            .setNegativeButton("取消", null)
+            .setNeutralButton("全选", null)
+            .setPositiveButton("删除所选", null)
+            .create()
+        open(next, anchor)
+        next.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            val selectAll = !checked.all { it }
+            checked.fill(selectAll)
+            for (index in checked.indices) next.listView.setItemChecked(index, selectAll)
+            updateButtons()
         }
-        val next=AlertDialog.Builder(activity).setTitle("跳转集数 · 1—$count").setView(ScrollView(activity).apply { addView(content) }).setNegativeButton("取消",null).setPositiveButton("定位",null).create()
-        next.setOnKeyListener { _,key,event ->
+        next.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val selection = checked.indices.filter { checked[it] }
+            next.dismiss()
+            onChoice(selection)
+        }
+        updateButtons()
+        next.listView.requestFocus()
+    }
+
+    fun choose(
+        title: String,
+        labels: List<String>,
+        anchor: View?,
+        onChoice: (Int) -> Unit,
+        extra: String? = null,
+        compact: Boolean = false,
+        selected: Int = -1,
+        covers: List<String> = emptyList(),
+        loadCover: (ImageView, String) -> Unit = { _, _ -> },
+        onBack: (() -> Unit)? = null,
+        onExtra: () -> Unit = {},
+    ) {
+        require(labels.isNotEmpty())
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(14))
+            background = TvVisual.panel(activity, modal = true)
+        }
+        content.addView(label(title, 21f).apply {
+            setTextColor(TvStyle.text)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(dp(8), 0, dp(8), dp(14))
+        })
+        val scroll = ScrollView(activity).apply {
+            isVerticalScrollBarEnabled = false
+            isFillViewport = false
+        }
+        val list = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(list)
+        content.addView(scroll)
+        val choices = mutableListOf<View>()
+        lateinit var next: AlertDialog
+        fun choice(value: String, checked: Boolean, action: () -> Unit) {
+            val row = LinearLayout(activity).apply {
+                id = View.generateViewId()
+                tag = "choice-${choices.size}"
+                gravity = Gravity.CENTER_VERTICAL
+                isFocusable = true
+                isFocusableInTouchMode = false
+                isClickable = true
+                minimumHeight = dp(48)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                contentDescription = value + if (checked) "，当前已选" else ""
+            }
+            val name = label(value, 16f).apply { setPadding(0, 0, dp(8), 0) }
+            val marker = label(if (checked) "✓" else "", 18f).apply {
+                gravity = Gravity.CENTER
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                setPadding(0, 0, 0, 0)
+            }
+            covers.getOrNull(choices.size)?.takeIf { it.isNotBlank() }?.let { url ->
+                val poster = ImageView(activity).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+                row.addView(poster, LinearLayout.LayoutParams(dp(54), dp(72)).apply { rightMargin = dp(12) })
+                loadCover(poster, url)
+            }
+            row.addView(name, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(marker, LinearLayout.LayoutParams(dp(26), -2))
+            fun paint(focused: Boolean) {
+                row.background = TvVisual.row(activity, focused, checked)
+                name.setTextColor(TvVisual.primary)
+                marker.setTextColor(TvVisual.accent)
+            }
+            paint(false)
+            row.setOnFocusChangeListener { _, focused -> paint(focused) }
+            row.setOnClickListener { next.dismiss(); action() }
+            list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+            choices += row
+        }
+        labels.forEachIndexed { index, value -> choice(value, index == selected) { onChoice(index) } }
+        if (extra != null) choice(extra, false, onExtra)
+        choices.forEachIndexed { index, view ->
+            view.nextFocusUpId = choices[maxOf(0, index - 1)].id
+            view.nextFocusDownId = choices[minOf(choices.lastIndex, index + 1)].id
+            view.nextFocusLeftId = view.id
+            view.nextFocusRightId = view.id
+        }
+        content.addView(label("确定选择 · 返回取消", 12f).apply {
+            setTextColor(TvStyle.muted)
+            setPadding(dp(8), dp(8), dp(8), 0)
+        })
+        next = AlertDialog.Builder(activity).create()
+        next.setView(content, 0, 0, 0, 0)
+        open(next, anchor)
+        if (onBack != null) next.setOnKeyListener { _, key, event ->
+            if (key == KeyEvent.KEYCODE_BACK) {
+                if (event.action == KeyEvent.ACTION_UP) { next.dismiss(); main.post { onBack() } }
+                true
+            } else false
+        }
+        next.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        next.window?.setDimAmount(.6f)
+        val width = minOf(dp(if (compact) 440 else 480), (activity.resources.displayMetrics.widthPixels * .82f).toInt())
+        content.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        val height = minOf(content.measuredHeight, (activity.resources.displayMetrics.heightPixels * .84f).toInt())
+        scroll.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        next.window?.setLayout(width, height)
+        val target = choices[selected.takeIf { it in labels.indices } ?: 0]
+        target.requestFocus()
+        target.post { if (next.isShowing) scroll.requestChildFocus(list, target) }
+    }
+
+    fun chooseGrid(
+        title: String,
+        labels: List<String>,
+        selected: Int,
+        anchor: View?,
+        onChoice: (Int) -> Unit,
+    ) {
+        val content = column()
+        val scroll = android.widget.ScrollView(activity)
+        val list = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(list)
+        content.addView(scroll)
+        val choices = mutableListOf<android.widget.TextView>()
+        lateinit var next: AlertDialog
+        labels.chunked(4).forEachIndexed { rowIndex, values ->
+            val row = LinearLayout(activity)
+            values.forEachIndexed { col, value ->
+                val index = rowIndex * 4 + col
+                val choice =
+                    android.widget.TextView(activity).apply {
+                        id = View.generateViewId()
+                        text = value
+                        textSize = 15f
+                        gravity = android.view.Gravity.CENTER
+                        isFocusable = true
+                        isClickable = true
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setPadding(dp(10), dp(10), dp(10), dp(10))
+                        contentDescription = value
+                        fun paint(focused: Boolean) {
+                            setTextColor(if (index == selected) TvStyle.accent else TvStyle.text)
+                            background = TvStyle.card(activity, focused, index == selected)
+                        }
+                        paint(false)
+                        setOnFocusChangeListener { _, focused -> paint(focused) }
+                        setOnClickListener {
+                            next.dismiss()
+                            onChoice(index)
+                        }
+                    }
+                row.addView(
+                    choice,
+                    LinearLayout.LayoutParams(0, dp(46), 1f).apply {
+                        setMargins(dp(4), dp(4), dp(4), dp(4))
+                    },
+                )
+                choices += choice
+            }
+            repeat(4 - values.size) {
+                row.addView(View(activity), LinearLayout.LayoutParams(0, dp(46), 1f))
+            }
+            list.addView(row)
+        }
+        choices.forEachIndexed { i, v ->
+            v.nextFocusLeftId = if (i % 4 == 0) v.id else choices[i - 1].id
+            v.nextFocusRightId =
+                if (i % 4 == 3 || i == choices.lastIndex) v.id else choices[i + 1].id
+            v.nextFocusUpId = choices.getOrNull(i - 4)?.id ?: v.id
+            v.nextFocusDownId =
+                choices.getOrNull(i + 4)?.id
+                    ?: if (i / 4 < choices.lastIndex / 4) choices.last().id else v.id
+        }
+        next =
+            AlertDialog.Builder(activity)
+                .setTitle(title)
+                .setView(content)
+                .setNegativeButton("返回", null)
+                .create()
+        open(next, anchor)
+        next.window?.setLayout(
+            (activity.resources.displayMetrics.widthPixels * .85f).toInt(),
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        choices.getOrNull(selected.coerceAtLeast(0))?.requestFocus()
+    }
+
+    fun episodePicker(count: Int, current: Int, anchor: View?, select: (Int) -> Unit) {
+        val content = column()
+        var digits = (current + 1).toString()
+        var replace = true
+        val value = label(digits, 28f).apply { gravity = Gravity.CENTER }
+        content.addView(value)
+        val error = label("输入集数后，选择「播放此集」", 14f)
+        content.addView(error)
+        fun digit(key: String) {
+            digits = if (replace) key else (digits + key).take(6)
+            replace = false
+            value.text = digits
+            error.text = "输入集数后，选择「播放此集」"
+        }
+        fun erase() {
+            digits = if (replace) "" else digits.dropLast(1)
+            replace = false
+            value.text = digits.ifEmpty { "—" }
+        }
+        val buttons = mutableListOf<Button>()
+        listOf(
+                listOf("1", "2", "3"),
+                listOf("4", "5", "6"),
+                listOf("7", "8", "9"),
+                listOf("清空", "0", "退格"),
+            )
+            .forEach { keys ->
+                val row = LinearLayout(activity)
+                keys.forEach { key ->
+                    val button =
+                        Button(activity).apply {
+                            id = View.generateViewId()
+                            text = key
+                            setTextColor(TvStyle.text)
+                            minHeight = dp(42)
+                            backgroundTintList =
+                                android.content.res.ColorStateList(
+                                    arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf()),
+                                    intArrayOf(TvStyle.raised, TvStyle.surface),
+                                )
+                            setOnClickListener {
+                                when (key) {
+                                    "清空" -> {
+                                        digits = ""
+                                        replace = false
+                                        value.text = "—"
+                                    }
+                                    "退格" -> erase()
+                                    else -> digit(key)
+                                }
+                            }
+                        }
+                    buttons += button
+                    row.addView(button, LinearLayout.LayoutParams(0, -2, 1f))
+                }
+                content.addView(row)
+            }
+        val next =
+            AlertDialog.Builder(activity)
+                .setTitle("跳转集数 · 1—$count")
+                .setView(ScrollView(activity).apply { addView(content) })
+                .setNegativeButton("取消", null)
+                .setPositiveButton("播放此集", null)
+                .create()
+        next.setOnKeyListener { _, key, event ->
             when {
-                key in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> { if(event.action==KeyEvent.ACTION_DOWN) digit((key-KeyEvent.KEYCODE_0).toString()); true }
-                key==KeyEvent.KEYCODE_DEL -> { if(event.action==KeyEvent.ACTION_DOWN) erase(); true }
+                key in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> {
+                    if (event.action == KeyEvent.ACTION_DOWN)
+                        digit((key - KeyEvent.KEYCODE_0).toString())
+                    true
+                }
+                key == KeyEvent.KEYCODE_DEL -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) erase()
+                    true
+                }
                 else -> false
             }
         }
-        open(next,anchor)
-        val locate=next.getButton(AlertDialog.BUTTON_POSITIVE)
-        val cancel=next.getButton(AlertDialog.BUTTON_NEGATIVE)
-        buttons.forEachIndexed { i,button ->
-            button.nextFocusLeftId=buttons[if(i%3==0) i else i-1].id
-            button.nextFocusRightId=buttons[if(i%3==2) i else i+1].id
-            button.nextFocusUpId=buttons[if(i<3) i else i-3].id
-            button.nextFocusDownId=if(i<9) buttons[i+3].id else locate.id
+        open(next, anchor)
+        val locate = next.getButton(AlertDialog.BUTTON_POSITIVE)
+        val cancel = next.getButton(AlertDialog.BUTTON_NEGATIVE)
+        buttons.forEachIndexed { i, button ->
+            button.nextFocusLeftId = buttons[if (i % 3 == 0) i else i - 1].id
+            button.nextFocusRightId = buttons[if (i % 3 == 2) i else i + 1].id
+            button.nextFocusUpId = buttons[if (i < 3) i else i - 3].id
+            button.nextFocusDownId = if (i < 9) buttons[i + 3].id else locate.id
         }
-        locate.nextFocusUpId=buttons[10].id; cancel.nextFocusUpId=buttons[9].id
+        locate.nextFocusUpId = buttons[10].id
+        cancel.nextFocusUpId = buttons[9].id
         next.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val target=EpisodeTarget.parse(digits,count)
-            if(target==null) error.text="请输入 1—$count 之间的集数"
-            else { next.dismiss(); select(target) }
+            val target = EpisodeTarget.parse(digits, count)
+            if (target == null) error.text = "请输入 1—$count 之间的集数"
+            else {
+                next.dismiss()
+                select(target)
+            }
         }
         buttons.first().requestFocus()
     }
-    private fun qr(url: String)=ImageView(activity).apply {
-        val bits=QRCodeWriter().encode(url,BarcodeFormat.QR_CODE,360,360)
-        val pixels=IntArray(360*360) { i->if(bits[i%360,i/360]) Color.BLACK else Color.WHITE }
-        setImageBitmap(Bitmap.createBitmap(pixels,360,360,Bitmap.Config.ARGB_8888))
-        contentDescription="二维码"
-    }
-    fun phoneInput(anchor: View?,submit: (String)->Unit) {
-        val address=phoneAddress()
-        if(address==null) {
-            info("手机输入","请让电视和手机连接同一局域网（Wi-Fi 或有线网络）后重试。",anchor); return
-        }
-        phoneAnchor=anchor; phoneSubmit=submit
-        val content=column(); val status=label("正在生成二维码…"); content.addView(status)
-        val next=AlertDialog.Builder(activity).setTitle("手机输入剧名").setView(content).setNegativeButton("关闭",null).create()
-        phoneDialog=next; phoneContent=content
-        open(next,anchor)
-        startPhoneSession(next,content,address)
-    }
-    /** 电视在用的局域网地址；拿不到就是没连上 Wi-Fi 或有线。 */
-    private fun phoneAddress(): String? {
-        val connectivity=activity.getSystemService(ConnectivityManager::class.java)
-        val network=connectivity.activeNetwork
-        val capabilities=connectivity.getNetworkCapabilities(network) ?: return null
-        if(!(capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) return null
-        return connectivity.getLinkProperties(network)?.linkAddresses?.map { it.address }?.firstOrNull { it is Inet4Address && it.isSiteLocalAddress }?.hostAddress
-    }
-    /**
-     * 开一个手机输入会话。owner 是这个会话所属的弹窗：弹窗已经被换掉（用户关了、
-     * 或者过期重开），这个会话就没用了，直接关掉。
-     */
-    private fun startPhoneSession(owner: AlertDialog?,content: LinearLayout?,address: String) {
-        worker.execute {
-            try {
-                // 回调里要判断「过期的/提交的是不是当前这张码」，所以先把 session 变量声明出来。
-                // 服务端线程虽然是在构造里起来的，但这两个回调最早也要 30 分钟后或用户提交时才响，
-                // 那时赋值早就完成了。
-                lateinit var session: PhoneSearchServer
-                session=PhoneSearchServer(address,{ query -> main.post { deliverPhoneQuery(query,session) } },{ main.post { sessions.expire(session) { expirePhoneSession() } } })
-                main.post {
-                    if(destroyed || (owner!=null && owner!==this@TvTools.dialog)) { session.close(); return@post }
-                    sessions.attach(session,session.url); phoneUrl=session.url
-                    if(content!=null) renderPhoneCode(content,session.url)
+
+    private fun qr(url: String) =
+        ImageView(activity).apply {
+            val bits = QRCodeWriter().encode(url, BarcodeFormat.QR_CODE, 360, 360)
+            val pixels =
+                IntArray(360 * 360) { i ->
+                    if (bits[i % 360, i / 360]) Color.BLACK else Color.WHITE
                 }
-            } catch(_: Exception) {
-                main.post { if(!destroyed && content!=null) { content.removeAllViews(); content.addView(label("无法开启手机输入，请检查网络后重试。")) } }
+            setImageBitmap(Bitmap.createBitmap(pixels, 360, 360, Bitmap.Config.ARGB_8888))
+            contentDescription = "二维码"
+        }
+
+    fun phoneConsole(url: String, anchor: View?, disconnect: () -> Unit) {
+        val content = column()
+        val row = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
+        row.addView(qr(url), LinearLayout.LayoutParams(dp(185), dp(185)))
+        row.addView(label("手机与电视连接同一局域网，扫码后用浏览器打开。\n可以搜索剧名、遥控播放、管理片单。\n关闭此窗口后仍可控制，播放中也能使用。\n电视退出应用后连接失效；请勿分享二维码。", 16f), LinearLayout.LayoutParams(0, -2, 1f))
+        content.addView(row)
+        content.addView(label(url, 12f))
+        open(AlertDialog.Builder(activity).setTitle("手机扫码控制")
+            .setView(content).setPositiveButton("继续看电视", null)
+            .setNegativeButton("断开所有手机") { _, _ -> disconnect() }.create(), anchor)
+    }
+
+    fun phoneInput(
+        anchor: View?,
+        inputTitle: String = "手机输入剧名",
+        pageTitle: String = "在电视上搜索",
+        pagePrompt: String = "输入剧名，电视会搜索全部短剧和漫剧。",
+        inputPlaceholder: String = "输入剧名或关键词",
+        extraFieldLabel: String? = null,
+        extraFieldPlaceholder: String? = null,
+        submit: (String?, String?) -> Unit,
+    ) {
+        val addresses =
+            runCatching {
+                    LanInputAddresses.find(
+                        NetworkCompat.manager(activity)
+                    )
+                }
+                .getOrDefault(emptyList())
+        if (addresses.isEmpty()) {
+            info("手机输入", "未找到可用的 Wi-Fi 或网线局域网地址。请检查电视网络；手机和电视需要在可互通的局域网内。", anchor)
+            return
+        }
+        showPhoneInput(
+            anchor, addresses, 0,
+            inputTitle, pageTitle, pagePrompt, inputPlaceholder,
+            extraFieldLabel, extraFieldPlaceholder, submit,
+        )
+    }
+
+    private fun showPhoneInput(
+        anchor: View?,
+        addresses: List<LanInputAddress>,
+        index: Int,
+        inputTitle: String,
+        pageTitle: String,
+        pagePrompt: String,
+        inputPlaceholder: String,
+        extraFieldLabel: String?,
+        extraFieldPlaceholder: String?,
+        submit: (String?, String?) -> Unit,
+    ) {
+        val selected = addresses[index]
+        val content = column()
+        val status = label("正在开启手机输入…")
+        content.addView(status)
+        val builder =
+            AlertDialog.Builder(activity)
+                .setTitle(inputTitle)
+                .setView(content)
+                .setNegativeButton("关闭", null)
+                .setPositiveButton("连接帮助", null)
+        if (addresses.size > 1) builder.setNeutralButton("切换地址", null)
+        val next = builder.create()
+        open(next, anchor)
+        next.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val message =
+                "请依次检查：\n1. 用手机浏览器打开二维码地址；扫码软件内打不开时，选择在浏览器打开。\n2. 手机不要只用移动数据；手机和电视需处于可互通的局域网。\n3. 访客 Wi-Fi、路由器设备隔离、VPN 可能阻断连接。\n4. 多个网络可尝试切换地址；电脑模拟器的内部地址通常无法被手机访问。\n\n返回时会重新生成二维码，旧地址随窗口关闭失效。"
+            val help =
+                AlertDialog.Builder(activity)
+                    .setTitle("手机连接不上")
+                    .setMessage(message)
+                    .setPositiveButton("重新生成二维码") { _, _ ->
+                        showPhoneInput(
+                            anchor, addresses, index,
+                            inputTitle, pageTitle, pagePrompt, inputPlaceholder,
+                            extraFieldLabel, extraFieldPlaceholder, submit,
+                        )
+                    }
+                    .setNegativeButton("关闭", null)
+                    .create()
+            open(help, anchor)
+        }
+        if (addresses.size > 1)
+            next.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                choose(
+                    "选择电视网络地址",
+                    addresses.map { "${it.label} · ${it.address}" },
+                    anchor,
+                    { chosen ->
+                        showPhoneInput(
+                            anchor, addresses, chosen,
+                            inputTitle, pageTitle, pagePrompt, inputPlaceholder,
+                            extraFieldLabel, extraFieldPlaceholder, submit,
+                        )
+                    },
+                )
+            }
+                worker.execute {
+            try {
+                val session =
+                    PhoneSearchServer(
+                        selected.address,
+                        { query, extra ->
+                            main.post {
+                                if (dialog === next) {
+                                    next.dismiss()
+                                    submit(query, extra)
+                                }
+                            }
+                        },
+                        { main.post { if (dialog === next) status.text = "二维码已过期，请关闭后重新打开。" } },
+                        onConnected = {
+                            main.post { if (dialog === next) status.text = "手机已连接，请在手机上输入并发送。" }
+                        },
+                        pageTitle = pageTitle,
+                        pagePrompt = pagePrompt,
+                        inputPlaceholder = inputPlaceholder,
+                        extraFieldLabel = extraFieldLabel,
+                        extraFieldPlaceholder = extraFieldPlaceholder,
+                    )
+                main.post {
+                    if (dialog !== next) {
+                        session.close()
+                        return@post
+                    }
+                    phone = session
+                    content.removeAllViews()
+                    val row = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
+                    row.addView(qr(session.url), LinearLayout.LayoutParams(dp(185), dp(185)))
+                    val instructions = column()
+                    instructions.addView(
+                        label(
+                            "${selected.label} · ${selected.address}\n手机扫码后，用浏览器打开并提交。\n需要同一局域网；二维码有效 5 分钟。",
+                            16f,
+                        )
+                    )
+                    instructions.addView(label(session.url, 12f))
+                    row.addView(instructions, LinearLayout.LayoutParams(0, -2, 1f))
+                    content.addView(row)
+                    status.text = "等待手机连接…"
+                    content.addView(status)
+                }
+            } catch (_: Exception) {
+                main.post { if (dialog === next) status.text = "此地址无法开启手机输入，请关闭重试，或切换其他网络地址。" }
             }
         }
     }
-    private fun renderPhoneCode(content: LinearLayout,url: String) {
-        content.removeAllViews()
-        val row=LinearLayout(activity).apply { gravity=Gravity.CENTER_VERTICAL }
-        row.addView(qr(url),LinearLayout.LayoutParams(dp(185),dp(185)))
-        val instructions=column()
-        instructions.addView(label("手机扫码后用浏览器打开，输入剧名发送到电视。\n需连接同一局域网；会话最长 30 分钟，过期会自动换一张新码。",16f))
-        instructions.addView(label(url,12f))
-        row.addView(instructions,LinearLayout.LayoutParams(0,-2,1f)); content.addView(row)
-    }
-    fun libraryTransfer(backup: String,anchor: View?,restore: (BackupData,Boolean)->Unit) {
-        val connectivity=activity.getSystemService(ConnectivityManager::class.java)
-        val network=connectivity.activeNetwork; val capabilities=connectivity.getNetworkCapabilities(network)
-        val address=connectivity.getLinkProperties(network)?.linkAddresses?.map { it.address }?.firstOrNull { it is Inet4Address && it.isSiteLocalAddress }?.hostAddress
-        if(address==null || capabilities==null || !(capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) {
-            info("备份与恢复","请让电视和手机连接同一局域网后重试。",anchor); return
+
+    fun libraryTransfer(backup: String, anchor: View?, restore: (BackupData, Boolean) -> Unit) {
+        val address = NetworkCompat.lanAddress(NetworkCompat.manager(activity))
+        if (address == null) {
+            info("备份与恢复", "请让电视和手机连接同一局域网后重试。", anchor)
+            return
         }
-        val content=column(); val status=label("正在生成二维码…"); content.addView(status)
-        val next=AlertDialog.Builder(activity).setTitle("手机备份与恢复").setView(ScrollView(activity).apply { addView(content) }).setNegativeButton("关闭",null).create()
-        open(next,anchor)
+        val content = column()
+        val status = label("正在生成二维码…")
+        content.addView(status)
+        val next =
+            AlertDialog.Builder(activity)
+                .setTitle("手机备份与恢复")
+                .setView(ScrollView(activity).apply { addView(content) })
+                .setNegativeButton("关闭", null)
+                .create()
+        open(next, anchor)
         worker.execute {
             try {
-                val session=LibraryTransferServer(address,backup,{ data -> main.post {
-                    if(destroyed || dialog!==next) return@post
-                    next.dismiss()
-                    val preview=column()
-                    preview.addView(label("备份含 ${data.favorites.size} 部收藏、${data.history.size} 条观看记录、${data.searches.size} 条搜索、${data.later.size} 部稍后看、${data.hidden.size} 部已隐藏推荐。\n\n收藏合并，观看位置以较新的记录为准；已有收藏优先保留（最多 500 部），历史保留最近 200 条。",16f))
-                    val settings=CheckBox(activity).apply { text="同时恢复播放设置和内容分类"; isChecked=false }; preview.addView(settings)
-                    val confirm=AlertDialog.Builder(activity).setTitle("确认恢复本机记录")
-                        .setView(ScrollView(activity).apply { addView(preview) }).setNegativeButton("取消",null)
-                        .setPositiveButton("合并恢复") { _,_-> restore(data,settings.isChecked) }.create()
-                    open(confirm,anchor); confirm.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus()
-                } },{ main.post { if(!destroyed && dialog===next) { content.removeAllViews(); content.addView(label("二维码已过期，请关闭后重新打开。")) } } })
+                val session =
+                    LibraryTransferServer(
+                        address,
+                        backup,
+                        { data ->
+                            main.post {
+                                if (dialog !== next) return@post
+                                next.dismiss()
+                                val preview = column()
+                                preview.addView(
+                                    label(
+                                        "备份含 ${data.favorites.size} 部收藏、${data.history.size} 条观看记录、${data.searches.size} 条搜索、${data.later.size} 部稍后看、${data.hidden.size} 部已隐藏推荐。\n\n收藏合并，观看位置以较新的记录为准；已有收藏优先保留（最多 500 部），历史保留最近 200 条。",
+                                        16f,
+                                    )
+                                )
+                                val settings =
+                                    CheckBox(activity).apply {
+                                        text = "同时恢复播放设置和内容分类"
+                                        isChecked = false
+                                    }
+                                preview.addView(settings)
+                                val confirm =
+                                    AlertDialog.Builder(activity)
+                                        .setTitle("确认恢复本机记录")
+                                        .setView(ScrollView(activity).apply { addView(preview) })
+                                        .setNegativeButton("取消", null)
+                                        .setPositiveButton("合并恢复") { _, _ ->
+                                            restore(data, settings.isChecked)
+                                        }
+                                        .create()
+                                open(confirm, anchor)
+                                confirm.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus()
+                            }
+                        },
+                        {
+                            main.post {
+                                if (dialog === next) {
+                                    content.removeAllViews()
+                                    content.addView(label("二维码已过期，请关闭后重新打开。"))
+                                }
+                            }
+                        },
+                    )
                 main.post {
-                    if(destroyed || dialog!==next) { session.close(); return@post }
-                    sessions.attach(session); content.removeAllViews()
-                    val row=LinearLayout(activity).apply { gravity=Gravity.CENTER_VERTICAL }
-                    row.addView(qr(session.url),LinearLayout.LayoutParams(dp(185),dp(185)))
-                    val instructions=column()
-                    instructions.addView(label("手机扫码，用浏览器下载备份或选择备份文件恢复。\n仅限同一局域网；关闭即失效，最长 5 分钟。恢复需在电视确认。",16f))
-                    instructions.addView(label(session.url,12f)); row.addView(instructions,LinearLayout.LayoutParams(0,-2,1f)); content.addView(row)
+                    if (dialog !== next) {
+                        session.close()
+                        return@post
+                    }
+                    phone = session
+                    content.removeAllViews()
+                    val row = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
+                    row.addView(qr(session.url), LinearLayout.LayoutParams(dp(185), dp(185)))
+                    val instructions = column()
+                    instructions.addView(
+                        label("手机扫码，用浏览器下载备份或选择备份文件恢复。\n仅限同一局域网；关闭即失效，最长 5 分钟。恢复需在电视确认。", 16f)
+                    )
+                    instructions.addView(label(session.url, 12f))
+                    row.addView(instructions, LinearLayout.LayoutParams(0, -2, 1f))
+                    content.addView(row)
                 }
-            } catch(_: Exception) { main.post { if(!destroyed && dialog===next) status.text="无法开启备份传输，请检查网络后重试。" } }
+            } catch (_: Exception) {
+                main.post { if (dialog === next) status.text = "无法开启备份传输，请检查网络后重试。" }
+            }
         }
     }
 }

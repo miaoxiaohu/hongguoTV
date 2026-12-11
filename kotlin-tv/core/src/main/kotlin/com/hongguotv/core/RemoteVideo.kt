@@ -1,151 +1,356 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.core
 
+// 远程视频资源处理：管理播放数据读取与资源关闭。
+
+import java.io.Closeable
+import java.io.EOFException
+import java.io.IOException
+import java.io.InputStream
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
+import java.net.ProtocolException
+import java.util.concurrent.TimeUnit
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.Closeable
-import java.io.IOException
+import okhttp3.Response
 
 /** One playback stream. No listening socket or local HTTP service. */
-class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeable {
-    @Volatile private var closed=false
-    private val calls=mutableSetOf<Call>()
-    data class Range(val bytes: ByteArray,val total: Long)
-    /**
-     * The size of the resource, in bytes.
-     *
-     * It is written by [prepare] on one thread and read by the player on another, so it has to
-     * be visible to the reader: without that, the player can read a stale zero and treat the
-     * whole episode as empty.
-     */
-    @Volatile var total: Long=0; private set
-    private lateinit var prepared: MediaCrypto.Prepared
-    @Volatile private var prefix=byteArrayOf()
-    /** True once the index has been read and the stream can be decrypted. */
-    @Volatile private var ready=false
-    /**
-     * How long the media is, in milliseconds, as the container says.
-     *
-     * Zero when the container does not say. It is what tells a ten-second sample from an
-     * episode: the public page hosts `video/public/<id>/360p.mp4`, which is exactly ten
-     * seconds long (measured 2026-11-01), and that file used to be handed to the player as if
-     * it were the episode - ten seconds of 360p, then a playback failure, then a retry.
-     */
-    @Volatile var durationMs: Long=0; private set
+class RemoteVideo(private val http: OkHttpClient, info: StreamInfo) : Closeable {
+    @Volatile var info = info
+        private set
+    @Volatile private var closed = false
+    private val calls = mutableSetOf<Call>()
 
-    /**
-     * One request for the bytes of [start]..[end].
-     *
-     * RFC 7233 lets a server answer with less than was asked for, so a shorter range is not a
-     * failure by itself. What has to hold is that the bytes start where the request did and
-     * that they do not run past the resource - a range that starts somewhere else, or one that
-     * claims more than the file holds, is a real mismatch and the episode cannot be assembled
-     * from it.
-     */
-    private fun requestRange(start: Long,end: Long): Range {
-        val request=Request.Builder().url(info.url).header("User-Agent",VendorConstants.VIDEO_UA).header("Referer","https://novel.snssdk.com/").header("Range","bytes=$start-$end").header("Accept-Encoding","identity").build()
-        val call=http.newCall(request)
-        synchronized(calls) { if(closed) throw IOException("播放请求已取消"); calls+=call }
+    data class Range(val bytes: ByteArray, val total: Long)
+
+    /** A prepared stream can move to a new player without inheriting the old player's HTTP calls. */
+    class PreparedSource internal constructor(
+        private val info: StreamInfo,
+        private val size: Long,
+        private val prepared: MediaCrypto.Prepared,
+        private val prefix: ByteArray,
+    ) {
+        fun open(http: OkHttpClient): RemoteVideo = RemoteVideo(http, info).also { next ->
+            next.total = size
+            next.prefix = prefix
+            next.prepared = prepared
+        }
+    }
+
+    fun preparedSource(): PreparedSource? = synchronized(calls) {
+        if (closed || !::prepared.isInitialized) null
+        else PreparedSource(info, total, prepared, prefix)
+    }
+
+    var total: Long = 0
+        private set
+
+    @Volatile private lateinit var prepared: MediaCrypto.Prepared
+    @Volatile private var prefix = byteArrayOf()
+
+    private class RangeHttpFailure(code: Int, val retryable: Boolean) :
+        IOException("视频服务器不支持分段读取（HTTP $code）")
+
+    private fun newCall(url: String, start: Long, end: Long): Call {
+        if (closed) throw IOException("播放请求已取消")
+        require(start >= 0 && end >= start && end - start < 8 * 1024 * 1024)
+        val request =
+            Request.Builder()
+                .url(url)
+                .header("User-Agent", VendorConstants.VIDEO_UA)
+                .header("Referer", "https://novel.snssdk.com/")
+                .header("Range", "bytes=$start-$end")
+                .header("Accept-Encoding", "identity")
+                .build()
+        val call = http.newCall(request)
+        synchronized(calls) {
+            if (closed) throw IOException("播放请求已取消")
+            calls += call
+        }
+        return call
+    }
+
+    private fun rangeSize(response: Response, start: Long, end: Long, expectedTotal: Long): Pair<Int, Long> {
+        if (response.code != 206) {
+            val retryable = response.code in 500..599 && response.header("Retry-After").isNullOrBlank()
+            throw RangeHttpFailure(response.code, retryable)
+        }
+        val match =
+            Regex("bytes (\\d+)-(\\d+)/(\\d+)")
+                .matchEntire(response.header("Content-Range").orEmpty())
+                ?: throw IOException("视频分段响应异常")
+        val (begin, finish, size) = match.destructured
+        val full = size.toLong()
+        val last = minOf(end, full - 1)
+        if (begin.toLong() != start || finish.toLong() != last || full <= start)
+            throw IOException("视频分段范围不匹配")
+        if (expectedTotal != 0L && full != expectedTotal) throw IOException("视频资源已变化，请重试")
+        return (last - start + 1).toInt() to full
+    }
+
+    private fun range(url: String, start: Long, end: Long, expectedTotal: Long = total): Range {
+        val call = newCall(url, start, end)
         try {
             return RequestScope.execute(call) { response ->
-                if(response.code!=206) throw IOException("视频服务器不支持分段读取（HTTP ${response.code}）")
-                val match=Regex("bytes (\\d+)-(\\d+)/(\\d+)").matchEntire(response.header("Content-Range").orEmpty()) ?: throw IOException("视频分段响应异常")
-                val (begin,finish,size)=match.destructured
-                val full=size.toLong()
-                if(full<=0) throw IOException("视频分段范围不匹配")
-                val from=begin.toLong(); val to=finish.toLong()
-                if(from!=start || to<from || to>full-1) throw IOException("视频分段范围不匹配")
-                if(total!=0L && full!=total) throw IOException("视频资源已变化，请重试")
-                // A server may stop short of the requested end, and may even answer with more
-                // than was asked for; only the bytes inside the request are used.
-                val usable=minOf(to,end)
-                val n=(usable-from+1).toInt(); val body=response.body ?: throw IOException("视频分段为空")
-                val bytes=body.source().readByteArray(n.toLong())
-                Range(bytes,full)
+                val (n, full) = rangeSize(response, start, end, expectedTotal)
+                val body = response.body ?: throw IOException("视频分段为空")
+                val bytes = body.source().readByteArray(n.toLong())
+                Range(bytes, full)
             }
-        } finally { synchronized(calls) { calls-=call } }
+        } finally {
+            synchronized(calls) { calls -= call }
+        }
     }
 
     /**
-     * The bytes of [start]..[end], asking for the rest when the server answers with less.
-     *
-     * The bytes that come back have to be the ones that were asked for, in order and without a
-     * gap, so a short answer is continued with another request from where it stopped instead of
-     * being treated as a broken range. The loop stops at the end of the request, at the end of
-     * the resource, or when the server keeps answering with nothing - the last one is a broken
-     * server, not a short answer.
+     * Consume the index progressively within one request. Avoid a second round trip when moov ends
+     * after the initial probe but inside the existing 256 KiB range.
      */
-    private fun range(start: Long,end: Long): Range {
-        if(closed) throw IOException("播放请求已取消")
-        require(start>=0 && end>=start && end-start<8*1024*1024)
-        val out=java.io.ByteArrayOutputStream()
-        var cursor=start; var full=0L; var continuations=0
-        while(cursor<=end) {
-            val part=requestRange(cursor,end)
-            full=part.total
-            if(part.bytes.isEmpty()) break
-            out.write(part.bytes); cursor+=part.bytes.size
-            if(cursor>end || cursor>full-1) break
-            if(++continuations>MAX_RANGE_CONTINUATIONS) throw IOException("视频分段响应过短")
+    private fun indexPrefix(url: String, initialBytes: Int): Range {
+        val call = newCall(url, 0, 256 * 1024 - 1)
+        try {
+            return RequestScope.execute(call) { response ->
+                val (size, full) = rangeSize(response, 0, 256 * 1024 - 1, total)
+                val source = (response.body ?: throw IOException("视频分段为空")).source()
+                val first = source.readByteArray(minOf(initialBytes, size).toLong())
+                val needed = minOf(MediaCrypto.headerEnd(first, full), size)
+                val bytes =
+                    if (needed > first.size)
+                        first + source.readByteArray((needed - first.size).toLong())
+                    else first
+                Range(bytes, full)
+            }
+        } finally {
+            synchronized(calls) { calls -= call }
         }
-        return Range(out.toByteArray(),full)
     }
-    @Synchronized fun prepare(): RemoteVideo {
-        if(::prepared.isInitialized) return this
-        val first=range(0,256*1024-1); total=first.total
-        prefix=first.bytes
-        val end=MediaCrypto.headerEnd(first.bytes,total)
-        val header=if(end>first.bytes.size) first.bytes+range(first.bytes.size.toLong(),end-1L).bytes else first.bytes.copyOf(end)
-        val index=MediaCrypto.prepare(header,info.key)
-        if(index.samples.any { it.end>total }) throw IOException("视频样本超出资源大小")
-        durationMs=MediaCrypto.mediaDurationMs(header) ?: 0L
-        // A clip that is over in a few seconds is not the episode. Playing it anyway is what
-        // made the box look broken: ten seconds of 360p, a failure, and a retry that did the
-        // same thing again.
-        //
-        // The index is only remembered once the clip has been accepted, so that a stream which
-        // was refused says so again the next time it is prepared.
-        if(durationMs in 1..SAMPLE_CLIP_MAX_MS) throw SampleClipException(durationMs)
-        prepared=index
-        ready=true
+
+    private fun <T> withCdnFallback(open: (String) -> T): T {
+        val url = info.url
+        return try {
+            open(url)
+        } catch (failure: IOException) {
+            tryBackup(url, failure, open)
+        }
+    }
+
+    private fun <T> tryBackup(failedUrl: String, failure: IOException, open: (String) -> T): T {
+        val retryable = when (failure) {
+            is RangeHttpFailure -> failure.retryable
+            is SocketTimeoutException, is EOFException -> true
+            is ProtocolException -> failure.message?.startsWith("unexpected end of stream") == true
+            is InterruptedIOException -> failure.message == "timeout" || failure.message == "deadline reached"
+            else -> false
+        }
+        if (!retryable) throw failure
+        return synchronized(this) {
+            RequestScope.ensureActive()
+            if (closed) throw failure
+            val current = info
+            if (current.url != failedUrl) return@synchronized open(current.url)
+            val backup = current.backupUrl?.takeUnless { it == current.url } ?: throw failure
+            // Consume the one backup attempt even if verification or the new range fails.
+            info = current.copy(backupUrl = null)
+            try {
+                if (::prepared.isInitialized) verifyBackupIndex(backup)
+                open(backup).also { info = info.copy(url = backup) }
+            } catch (error: IOException) {
+                if (error !== failure) error.addSuppressed(failure)
+                throw error
+            }
+        }
+    }
+
+    private fun verifyBackupIndex(backup: String) {
+        val size = prepared.header.size
+        val original = prefix
+        val index = RequestScope.withDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(4)) {
+            range(backup, 0, size - 1L).bytes
+        }
+        if (index.size != size || index.indices.any { index[it] != original[it] })
+            throw IOException("备用视频资源的索引与当前集不一致")
+    }
+
+    /**
+     * One bounded HTTP range, delivered as bytes arrive instead of waiting for the whole body. The
+     * playback data source owns this reader; close() interrupts an outstanding body read.
+     */
+    fun openRead(start: Long, length: Int): InputStream {
+        check(::prepared.isInitialized)
+        require(start in 0 until total && length in 1..1024 * 1024)
+        val end = minOf(total - 1, start + length - 1)
+        val initial = withCdnFallback { url -> openRange(url, start, end) }
+        return object : InputStream() {
+            private var range = initial
+            private var position = start
+            private var remaining = (end - start + 1).toInt()
+            private var readerClosed = false
+            private val scratch = ByteArray(32 * 1024)
+
+            override fun read(): Int {
+                val single = ByteArray(1)
+                return if (read(single, 0, 1) < 0) -1 else single[0].toInt() and 255
+            }
+
+            override fun read(target: ByteArray, offset: Int, count: Int): Int {
+                require(offset >= 0 && count >= 0 && offset <= target.size - count)
+                if (count == 0) return 0
+                if (readerClosed || closed) throw IOException("播放请求已取消")
+                if (remaining == 0) return -1
+                val limit = minOf(count, remaining, scratch.size)
+                val n = try {
+                    range.read(scratch, limit)
+                } catch (failure: IOException) {
+                    val interruptedUrl = range.url
+                    range.close()
+                    range = tryBackup(interruptedUrl, failure) { url -> openRange(url, position, end) }
+                    range.read(scratch, limit)
+                }
+                MediaCrypto.decrypt(scratch.copyOf(n), position, info.key, prepared)
+                    .copyInto(target, offset)
+                position += n
+                remaining -= n
+                return n
+            }
+
+            override fun close() {
+                if (readerClosed) return
+                readerClosed = true
+                range.close()
+            }
+        }
+    }
+
+    private fun openRange(url: String, start: Long, end: Long): OpenRange {
+        val call = newCall(url, start, end)
+        // The player may stop consuming a range while paused or sufficiently buffered.
+        // A wall-clock call timeout would cancel healthy streams during that idle time.
+        // Keep the client's connect/read timeouts and explicit close() cancellation.
+        call.timeout().clearTimeout()
+        var response: Response? = null
+        try {
+            val opened = call.execute()
+            response = opened
+            val (size, _) = rangeSize(opened, start, end, total)
+            return OpenRange(url, call, opened, size)
+        } catch (error: Exception) {
+            call.cancel()
+            response?.close()
+            synchronized(calls) { calls -= call }
+            throw error
+        }
+    }
+
+    private inner class OpenRange(
+        val url: String,
+        private val call: Call,
+        private val response: Response,
+        private var remaining: Int,
+    ) : Closeable {
+        private val input = (response.body ?: throw IOException("视频分段为空")).byteStream()
+        private var released = false
+
+        fun read(target: ByteArray, count: Int): Int {
+            if (released) throw IOException("播放请求已取消")
+            val read = input.read(target, 0, count)
+            if (read < 0) throw EOFException("视频分段意外结束")
+            remaining -= read
+            return read
+        }
+
+        override fun close() {
+            if (released) return
+            released = true
+            if (remaining > 0) call.cancel()
+            try {
+                response.close()
+            } finally {
+                synchronized(calls) { calls -= call }
+            }
+        }
+    }
+
+    private fun readIndex(url: String, initialBytes: Int): Pair<Range, ByteArray> {
+        val first =
+            if (initialBytes < 256 * 1024) indexPrefix(url, initialBytes)
+            else range(url, 0, 256 * 1024 - 1)
+        val end = MediaCrypto.headerEnd(first.bytes, first.total)
+        val header =
+            if (end > first.bytes.size)
+                first.bytes + range(url, first.bytes.size.toLong(), end - 1L, first.total).bytes
+            else first.bytes.copyOf(end)
+        return first to header
+    }
+
+    @JvmOverloads
+    @Synchronized
+    fun prepare(initialBytes: Int = 256 * 1024): RemoteVideo {
+        require(initialBytes in 16 * 1024..256 * 1024)
+        if (::prepared.isInitialized) return this
+        val (first, header) = withCdnFallback { url ->
+            if (info.backupUrl == null) readIndex(url, initialBytes)
+            else RequestScope.withDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(4)) {
+                readIndex(url, initialBytes)
+            }
+        }
+        val layout = MediaCrypto.prepare(header, info.key)
+        if (layout.samples.any { it.end > first.total }) throw IOException("视频样本超出资源大小")
+        total = first.total
+        prefix = if (header.size > first.bytes.size) header else first.bytes
+        prepared = layout
         return this
     }
+
     /** Bounded warm-up. Retains raw bytes so decryption still uses the absolute sample offset. */
-    @Synchronized fun warm(): RemoteVideo {
+    @Synchronized
+    fun warm(bytes: Int = 1024 * 1024): RemoteVideo {
+        require(bytes in 256 * 1024..4 * 1024 * 1024)
         prepare()
-        val size=minOf(total,1024*1024L).toInt()
-        if(prefix.size<size) prefix=prefix+range(prefix.size.toLong(),size-1L).bytes
+        val size = minOf(total, bytes.toLong()).toInt()
+        if (prefix.size < size) {
+            val next = withCdnFallback { url -> range(url, prefix.size.toLong(), size - 1L).bytes }
+            prefix = prefix + next
+        }
         return this
     }
-    fun read(start: Long,length: Int): ByteArray {
-        require(length in 1..1024*1024 && start>=0)
-        if(closed) throw IOException("播放请求已取消")
-        // Reading before the index is known used to answer with an empty array, and the player
-        // turned that into a generic "the episode ended early". Saying that the stream is not
-        // ready yet names the thing that is actually wrong.
-        if(!ready) throw IOException("视频尚未准备完成")
-        val size=total
-        if(start>=size) return byteArrayOf()
-        val cached=prefix; val end=minOf(size,start+length)
-        // 预热的那一段读完了就让它可回收：整集都挂在它上面，而播放器不会回头再读 —— 回头那
-        // 一下是跳转，那时候重新取一次，比让这一兆一直占着内存划算。
-        if(start>=cached.size && cached.isNotEmpty()) prefix=ByteArray(0)
-        val available=(minOf(end,cached.size.toLong())-start).coerceAtLeast(0).toInt()
-        val first=if(available>0) cached.copyOfRange(start.toInt(),start.toInt()+available) else byteArrayOf()
-        val raw=if(start+available<end) first+range(start+available,end-1).bytes else first
-        return MediaCrypto.decrypt(raw,start,info.key,prepared)
+
+    /** Bytes already held locally; a player can consume these before another network range. */
+    fun cachedBytes(start: Long): Int =
+        (prefix.size.toLong() - start).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
+
+    fun read(start: Long, length: Int): ByteArray {
+        require(length in 1..1024 * 1024 && start >= 0)
+        if (closed) throw IOException("播放请求已取消")
+        if (start >= total) return byteArrayOf()
+        val cached = prefix
+        val end = minOf(total, start + length)
+        val available = (minOf(end, cached.size.toLong()) - start).coerceAtLeast(0).toInt()
+        val first =
+            if (available > 0) cached.copyOfRange(start.toInt(), start.toInt() + available)
+            else byteArrayOf()
+        val raw =
+            if (start + available < end)
+                first + withCdnFallback { url -> range(url, start + available, end - 1).bytes }
+            else first
+        return MediaCrypto.decrypt(raw, start, info.key, prepared)
     }
-    override fun close() { synchronized(calls) { closed=true; calls.toList().forEach { it.cancel() }; calls.clear() } }
-    private companion object {
-        /** How many times one range may be continued before the server counts as broken. */
-        const val MAX_RANGE_CONTINUATIONS=64
-        /**
-         * How long a resource may be before it counts as a sample rather than an episode.
-         *
-         * The public page's preview is ten seconds; an episode of a short drama is a few
-         * minutes. The bound sits above the sample and far below any real episode.
-         */
-        const val SAMPLE_CLIP_MAX_MS=12_000L
+
+    /**
+     * Coded video dimensions after prepare(); null before prepare or when the header has no
+     * readable video track.
+     */
+    fun trackInfo(): VideoTracks.Track? {
+        if (!::prepared.isInitialized) return null
+        return VideoTracks.videoTrack(prepared.header)
+    }
+
+    override fun close() {
+        synchronized(calls) {
+            closed = true
+            calls.toList().forEach { it.cancel() }
+            calls.clear()
+        }
     }
 }

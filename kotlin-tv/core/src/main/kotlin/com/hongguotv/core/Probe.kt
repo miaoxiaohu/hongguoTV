@@ -2,638 +2,1309 @@ package com.hongguotv.core
 
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.File
-import java.io.IOException
-import java.io.PrintWriter
-
-/**
- * The largest response a probe reads.
- *
- * A probe is a diagnostic: it must not be the thing that dies. [okhttp3.ResponseBody.bytes]
- * reads the whole body into memory, so a body of any size takes the process with it.
- */
-private const val MAX_PROBE_BODY=16L*1024*1024
-
-/**
- * Reads a response body, refusing one that is too large.
- *
- * The length is checked while reading, so a body that does not announce its size is caught too.
- */
-private fun readBody(response: okhttp3.Response): ByteArray {
-    val body=response.body ?: return ByteArray(0)
-    if(body.contentLength()>MAX_PROBE_BODY) throw IOException("响应体过大（${body.contentLength()} 字节）")
-    val out=java.io.ByteArrayOutputStream(); val input=body.byteStream(); val buffer=ByteArray(64*1024)
-    while(true) {
-        val n=input.read(buffer); if(n<0) break
-        if(out.size()+n>MAX_PROBE_BODY) throw IOException("响应体超过 $MAX_PROBE_BODY 字节")
-        out.write(buffer,0,n)
-    }
-    return out.toByteArray()
-}
-
-/**
- * Where the probe's report goes.
- *
- * stdout alone is not enough on Windows: the JVM encodes it in the console's code page, so a
- * redirected run leaves a file of mojibake, and a report nobody can read is the one thing a
- * diagnostic must not produce. The console keeps what it can show, and the same lines are also
- * written to a UTF-8 file that can be read, diffed and pasted into an issue.
- */
-class ProbeReport(val path: String = "probe-report.txt") {
-    private val file = File(path)
-    private val writer: PrintWriter = PrintWriter(file.bufferedWriter(Charsets.UTF_8))
-    fun line(text: String) {
-        println(text)
-        writer.println(text)
-        writer.flush()
-    }
-    fun close() = writer.close()
-}
+import okhttp3.OkHttpClient
 
 fun main(args: Array<String>) {
-    val report = ProbeReport()
-    try {
-        run(args, report)
-    } finally {
-        report.close()
-        println("报告已写入 ${report.path}")
+    val repository = if (args.contains("--http1")) ContentRepository(http = OkHttpClient.Builder()
+        .protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()) else ContentRepository()
+    if (args.contains("--verify-directory")) {
+        try {
+            for ((series, minimumCount) in listOf("7709114780467858456" to 210, "7710503618658454553" to 78)) {
+                val detail = repository.detail(series)
+                check(detail.episodes.size >= minimumCount)
+                println("directory series=${detail.series.title}; episodes=${detail.episodes.size}")
+                for (index in listOf(3, detail.episodes.size / 2, detail.episodes.lastIndex).distinct()) {
+                    val ladder = repository.streamLadderWithCompatibility(detail.episodes[index])
+                    val rendition = checkNotNull(ladder.select(1080))
+                    RemoteVideo(repository.http, rendition.toStreamInfo()).use { remote ->
+                        remote.prepare()
+                        val head = remote.read(0, minOf(remote.total, 1024 * 1024).toInt())
+                        val tail = remote.read((remote.total - 65536).coerceAtLeast(0), minOf(remote.total, 65536).toInt())
+                        check(head.size > 8 && String(head, 4, 4) == "ftyp" && tail.isNotEmpty())
+                        println("directory episode=${index + 1}; quality=${rendition.quality}; codec=${rendition.codec}; head=${head.size}; tail=${tail.size}; mp4=true")
+                    }
+                }
+            }
+        } finally { repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown() }
+        return
+    }
+    if (args.contains("--issue61")) {
+        try {
+            for (keyword in listOf("无限白粥", "朕可是忠臣", "无限白粥")) {
+                val found = repository.searchAll(keyword)
+                println("keyword=$keyword; matches=${found.items.map { it.title to it.id }}")
+                for (series in found.items.take(1)) {
+                    val detail = repository.detail(series.id)
+                    println("series=${series.title}; episodes=${detail.episodes.size}")
+                    for (id in detail.episodes.take(2)) {
+                        try {
+                            val ladder = repository.streamLadderWithCompatibility(id)
+                            println("episode=$id; renditions=${ladder.renditions.size}")
+                            val stream = ladder.renditions.first().toStreamInfo()
+                            RemoteVideo(repository.http, stream).use { video ->
+                                video.prepare()
+                                println("episode=$id; bytes=${video.read(0, 65536).size}")
+                            }
+                        } catch (e: Exception) {
+                            println("episode=$id; error=${e.javaClass.simpleName}; message=${e.message?.replace(Regex("https?://[^\\s]+"), "[url]")}")
+                        }
+                    }
+                }
+            }
+        } finally {
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--verify-tv-playback")) {
+        var failures = 0
+        var verified = 0
+        try {
+            val home = repository.home()
+            for ((seriesIndex, series) in home.items.take(2).withIndex()) {
+                val detail = repository.detail(series.id)
+                println("tv series=${detail.series.title}; episodes=${detail.episodes.size}")
+                for ((index, id) in detail.episodes.take(2).withIndex()) {
+                    try {
+                        val ladder = repository.streamLadderWithCompatibility(id)
+                        val rendition = ladder.playbackOrder(720) { it.codec.lowercase() in listOf("h264", "h265", "avc", "hevc") }.first()
+                        RemoteVideo(repository.http, rendition.toStreamInfo()).use { remote ->
+                            remote.prepare()
+                            val file = java.io.File("/tmp/hongguo-tv-$seriesIndex-$index.mp4")
+                            file.outputStream().use { output ->
+                                var offset = 0L
+                                while (offset < remote.total) {
+                                    val bytes = remote.read(offset, minOf(1024 * 1024L, remote.total - offset).toInt())
+                                    check(bytes.isNotEmpty())
+                                    output.write(bytes)
+                                    offset += bytes.size
+                                }
+                            }
+                            println("tv episode=${index + 1}; quality=${rendition.quality}; codec=${rendition.codec}; bytes=${remote.total}; file=$file")
+                            verified++
+                        }
+                    } catch (error: Exception) {
+                        failures++
+                        val seen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Throwable, Boolean>())
+                        fun report(problem: Throwable) {
+                            if (!seen.add(problem) || seen.size > 20) return
+                            println("tv failure=${problem.javaClass.simpleName}; trace=" + when (problem) {
+                                is EmptyPlaybackResponseException -> problem.detail
+                                is PlaybackDiagnosticException -> problem.detail
+                                else -> "unavailable"
+                            })
+                            problem.cause?.let(::report)
+                            problem.suppressed.forEach(::report)
+                        }
+                        report(error)
+                        if (args.contains("--fail-fast")) throw error
+                    }
+                }
+            }
+            println("tv summary verified=$verified; failed=$failures")
+            check(verified > 0 && failures == 0) { "TV playback verification failed ($failures failures)" }
+        } finally { repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown() }
+        return
+    }
+    if (args.contains("--verify-playback")) {
+        val at = args.indexOf("--verify-playback")
+        val seriesId = args.getOrNull(at + 1) ?: error("用法: --verify-playback <seriesId> [count]")
+        val count = args.getOrNull(at + 2)?.toIntOrNull()?.coerceIn(1, 5) ?: 2
+        try {
+            val detail = repository.detail(seriesId)
+            println("verify title=${detail.series.title}; episodes=${detail.episodes.size}")
+            detail.episodes.take(count).forEachIndexed { index, id ->
+                val stream = repository.stream(id, 720)
+                RemoteVideo(repository.http, stream).use { remote ->
+                    remote.prepare()
+                    val first = remote.read(0, minOf(remote.total, 1024 * 1024).toInt())
+                    val tail = remote.read((remote.total - 65536).coerceAtLeast(0), minOf(remote.total, 65536).toInt())
+                    check(first.size > 8 && String(first, 4, 4) == "ftyp" && tail.isNotEmpty())
+                    println("verify episode=${index + 1}; quality=${stream.quality}; mediaBytes=${remote.total}; head=${first.size}; tail=${tail.size}; mp4=true")
+                }
+            }
+        } finally { repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown() }
+        return
+    }
+    if (args.contains("--category-recommendations")) {
+        try {
+            for (category in listOf(DramaCategory.COMIC, DramaCategory.REAL)) {
+                val cursor = RecommendationCursor()
+                val feed = RecommendationFeed(repository.http, cursor = cursor, category = category)
+                val first = feed.page(1)
+                val second = feed.page(2)
+                val fresh = second.items.count { row -> first.items.none { it.id == row.id } }
+                check(first.items.isNotEmpty() && fresh > 0)
+                val detail = repository.detail(first.items.first().id)
+                check(detail.episodes.isNotEmpty())
+                first.trialHints[first.items.first().id]?.let {
+                    check(it.episodeId == detail.episodes.first())
+                    check(it.episodeCount == detail.episodes.size)
+                }
+                println("category=${category.name}; directTrialHints=${first.trialHints.size}")
+                if (args.contains("--prepare-video")) {
+                    val remote =
+                        RemoteVideo(
+                            repository.http,
+                            repository.stream(detail.episodes.first(), 720),
+                        )
+                    try {
+                        remote.prepare()
+                        check(remote.total > 0)
+                        println("category=${category.name}; videoPrepared=true")
+                    } finally {
+                        remote.close()
+                    }
+                }
+                println(
+                    "category=${category.name}; first=${first.items.size}; second=${second.items.size}; new=$fresh; detailEpisodes=${detail.episodes.size}"
+                )
+            }
+        } finally {
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--recommendations")) {
+        try {
+            val cursor = RecommendationCursor()
+            val feed = RecommendationFeed(repository.http, cursor = cursor)
+            val first = feed.page(1)
+            val second = feed.page(2)
+            val new = second.items.count { row -> first.items.none { it.id == row.id } }
+            check(first.items.isNotEmpty() && second.items.isNotEmpty() && new > 0)
+            val refreshed = RecommendationFeed(repository.http, cursor = cursor.nextBatch()).page(1)
+            val initial = first.items.first()
+            val hint = first.trialHints[initial.id]
+            if (hint != null) {
+                val detail = repository.detail(initial.id)
+                check(hint.episodeId == detail.episodes.first())
+                check(hint.episodeCount == detail.episodes.size)
+            }
+            println("recommendationDirectTrialHints=${first.trialHints.size}")
+            println(
+                "officialFeed=true; first=${first.items.size}; second=${second.items.size}; new=$new; firstMore=${first.hasMore}; secondMore=${second.hasMore}; refreshed=${refreshed.items.size}; authenticated=false"
+            )
+        } finally {
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--discovery")) {
+        try {
+            for (category in DramaCategory.entries) {
+                val first = repository.discover(category)
+                val info = checkNotNull(first.discovery)
+                check(first.items.isNotEmpty() && info.topics.isNotEmpty())
+                val topic = info.topics.first()
+                val filtered = repository.discover(category, topic.id)
+                val second = repository.discover(category, topic.id, 2)
+                check(filtered.items.isNotEmpty() && second.items.isNotEmpty())
+                check(filtered.items.map { it.id } != second.items.map { it.id })
+                println(
+                    "category=${category.route}; topics=${info.topics.joinToString { it.label }}; first=${first.items.size}; filtered=${filtered.items.size}; secondPage=${second.items.size}; totalPages=${info.totalPages}"
+                )
+            }
+        } finally {
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--tv-rankings")) {
+        try {
+            for (board in RankBoard.entries) {
+                val snapshot = repository.rankSnapshot(board)
+                check(snapshot.items.isNotEmpty()) { "Empty ${board.name} board" }
+                println(
+                    "board=${board.name}; items=${snapshot.items.size}; topics=${snapshot.topics.joinToString(",")}; ranks=${snapshot.ranking.positions.values.mapNotNull { it.rank }.minOrNull()}..${snapshot.ranking.positions.values.mapNotNull { it.rank }.maxOrNull()}"
+                )
+            }
+        } finally {
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--issue38")) {
+        // 复现 issue #38「播放信息接口返回空响应」：同一请求构造下对比设备身份、device_level、
+        // 备选 host 与时钟偏差。输出仅含计数与档位元数据，不打印地址与凭据。
+        val sessionA = PlaybackDeviceSession()
+        val sessionB = PlaybackDeviceSession()
+        val repo = ContentRepository(playbackSession = sessionB)
+        try {
+            val keyword =
+                args.getOrNull(args.indexOf("--issue38") + 1)?.takeIf { !it.startsWith("--") }
+                    ?: "美人替嫁祁王"
+            val found =
+                runCatching { repo.search(keyword) }.getOrElse { repo.searchAll(keyword) }
+            val series =
+                found.items.firstOrNull { it.title == "春色韫韫，美人替嫁祁王" }
+                    ?: found.items.firstOrNull { "美人替嫁祁王" in it.title }
+            checkNotNull(series) { "search=${found.items.size}; no match for $keyword" }
+            println("issue38 series=${series.title}; id=${series.id}")
+            val detail = repo.detail(series.id)
+            println("issue38 episodes=${detail.episodes.size}")
+            val episode8 = detail.episodes.getOrNull(7) ?: detail.episodes.first()
+            val targets =
+                listOfNotNull(
+                    detail.episodes.getOrNull(0)?.let { "ep1" to it },
+                    "ep8" to episode8,
+                )
+            val identityA = sessionA.profile(repo.http)
+            println(
+                "issue38 identity=A; storeRegion=${Regex("store-region=([^;]+)").find(identityA.cookie)?.groupValues?.get(1) ?: "none"}"
+            )
+            for ((label, episodeId) in targets) {
+                for (level in listOf(1, 3)) {
+                    println(
+                        "issue38 probe=$label; level=$level; ${playerProbe(repo.http, sessionA, episodeId, level, PLAYER_HOST_PRIMARY)}"
+                    )
+                }
+            }
+            // 失效分集 id 假设：收藏/历史里可能保存着下架或重发前的旧 id。
+            println(
+                "issue38 probe=bogus; level=1; ${playerProbe(repo.http, sessionA, "1", 1, PLAYER_HOST_PRIMARY)}"
+            )
+            for (host in PLAYER_HOST_FALLBACKS) {
+                println(
+                    "issue38 host=$host; ${playerProbe(repo.http, sessionA, episode8, 1, host)}"
+                )
+            }
+            // 端到端：与线上 streamLadder 完全一致（repository 自持身份 B，含三次退避重试）。
+            try {
+                val ladder = repo.streamLadder(episode8)
+                println(
+                    "issue38 e2e=ok; tiers=${ladder.renditions.size}; codecs=${ladder.renditions.joinToString { it.codec }}"
+                )
+            } catch (problem: Exception) {
+                println(
+                    "issue38 e2e=FAILED; ${problem.javaClass.simpleName}; ${problem.message?.take(120)}"
+                )
+            }
+            // 身份标记实验：被标记身份是否持续失败、新身份是否立即恢复。
+            println(
+                "issue38 again=B1; ${playerProbe(repo.http, sessionB, episode8, 1, PLAYER_HOST_PRIMARY)}"
+            )
+            println(
+                "issue38 again=B2; ${playerProbe(repo.http, sessionB, episode8, 1, PLAYER_HOST_PRIMARY)}"
+            )
+            val sessionC = PlaybackDeviceSession()
+            println(
+                "issue38 again=C1; ${playerProbe(repo.http, sessionC, episode8, 1, PLAYER_HOST_PRIMARY)}"
+            )
+            val identityC = sessionC.profile(repo.http)
+            println(
+                "issue38 identity=C; storeRegion=${Regex("store-region=([^;]+)").find(identityC.cookie)?.groupValues?.get(1) ?: "none"}"
+            )
+            println(
+                "issue38 again=B3; ${playerProbe(repo.http, sessionB, episode8, 1, PLAYER_HOST_PRIMARY)}"
+            )
+            // 窗口捕捉：2 分钟内每 ~4 秒轮询三条路径（主 host 复用连接 / 主 host 新连接 /
+            // 备 host 新连接）。空响应窗口出现时，当场可见哪条路径能逃出去。
+            val deadline = System.currentTimeMillis() + 120_000
+            var cycle = 0
+            var empties = 0
+            while (System.currentTimeMillis() < deadline) {
+                cycle++
+                val marks =
+                    listOf(
+                            playerProbe(repo.http, sessionA, episode8, 1, PLAYER_HOST_PRIMARY),
+                            playerProbe(repo.http, sessionA, episode8, 1, PLAYER_HOST_PRIMARY, fresh = true),
+                            playerProbe(repo.http, sessionA, episode8, 1, PLAYER_HOST_FALLBACKS.first(), fresh = true),
+                        )
+                        .map { if (it.contains("EMPTY")) "E" else "." }
+                empties += marks.count { it == "E" }
+                if (marks.any { it == "E" })
+                    println(
+                        "issue38 window; cycle=$cycle; pooled=${marks[0]}; fresh=${marks[1]}; altHost=${marks[2]}"
+                    )
+                Thread.sleep(3000)
+            }
+            println("issue38 windowSummary; cycles=$cycle; empties=$empties")
+        } finally {
+            repo.http.connectionPool.evictAll()
+            repo.http.dispatcher.executorService.shutdown()
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--tab-matrix")) {
+        // 2026-11-02 video_tab 切换后续（方案 C）：官方现行 GET /reading/bookapi/video_tab/
+        // multi_video_model/v1/ 现状只给 bytevc2 低档 + bytevc1 1080P，竖屏 1080x1920 超出
+        // 电视解码上限且降无可降。跑请求参数矩阵（use_os_player / need_mp4_align / source /
+        // video_id_type / device_level 等），目标找回低档 bytevc1 供给。可选位置参数指定集 id；
+        // 命中可解档（* = max(w,h)≤1088）的非 base 变体用其余样本复核。输出仅含档位元数据，
+        // 不打印地址与凭据。
+        val session = PlaybackDeviceSession()
+        val repo = ContentRepository(playbackSession = session)
+        try {
+            val explicit = args.firstOrNull { it.matches(Regex("[0-9]{1,30}")) }
+            val samples =
+                if (explicit != null) {
+                    listOf("explicit" to explicit)
+                } else {
+                    repo.home().items.take(3).mapNotNull { item ->
+                        runCatching { repo.detail(item.id).episodes.firstOrNull() }
+                            .getOrNull()
+                            ?.let { item.id to it }
+                    }
+                }
+            check(samples.isNotEmpty()) { "no samples" }
+            val firstEpisode = samples.first().second
+            val base = tabBaseParams()
+            val variants: List<Pair<String, Map<String, String>>> =
+                listOf(
+                    "base" to base,
+                    "use_os_player=1" to base + ("use_os_player" to "1"),
+                    "need_mp4_align=1" to base + ("need_mp4_align" to "1"),
+                    "os1+mp4a1" to base + mapOf("use_os_player" to "1", "need_mp4_align" to "1"),
+                    "use_os_player=true" to base + ("use_os_player" to "true"),
+                    "need_all=0" to base + ("need_all_video_definition" to "0"),
+                    "device_level=0" to base + ("device_level" to "0"),
+                    "device_level=3" to base + ("device_level" to "3"),
+                    "source=1" to base + ("source" to "1"),
+                    "source=2" to base + ("source" to "2"),
+                    "video_id_type=1" to base + ("video_id_type" to "1"),
+                    "from_video_id=self" to base + ("from_video_id" to firstEpisode),
+                )
+            val results = mutableListOf<Pair<String, List<String>>>()
+            var matrixIndex = 0
+            for ((name, extra) in variants) {
+                if (matrixIndex > 0) Thread.sleep(400)
+                val line = tabProbe(repo.http, session, firstEpisode, extra)
+                results += name to listOf(line)
+                println("tab-matrix variant=$name; episode=$firstEpisode; $line")
+                matrixIndex++
+            }
+            val winners =
+                results
+                    .filter { (_, lines) -> lines.any { row -> row.substringAfter("renditions=").split(",").any { it.endsWith("*") } } }
+                    .map { it.first }
+            for ((label, episode) in samples.drop(1)) {
+                Thread.sleep(400)
+                println("tab-matrix confirm=base; label=$label; episode=$episode; ${tabProbe(repo.http, session, episode, base)}")
+                for (name in winners.take(3)) {
+                    Thread.sleep(400)
+                    val extra = variants.first { it.first == name }.second
+                    println(
+                        "tab-matrix confirm=$name; label=$label; episode=$episode; ${tabProbe(repo.http, session, episode, extra)}"
+                    )
+                }
+            }
+            println(
+                "tab-matrix bookapiOldPath; episode=$firstEpisode; ${tabOldPathProbe(repo.http, session, firstEpisode)}"
+            )
+            println("tab-matrix winners=$winners")
+        } finally {
+            repo.http.connectionPool.evictAll()
+            repo.http.dispatcher.executorService.shutdown()
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--tab-fallback")) {
+        // 2026-11-02 探针后续：video_tab 的低档编码供给按内容决定（部分剧集低档只发 bytevc2，
+        // 参数无法改变）。验证两条候选出路：① 全新设备身份是否改变该内容的编码供给；
+        // ② 模型内 fallback_api 遗留端点（历史上供系统播放器的兼容供给）现在的档位与编码。
+        // 输出仅含档位元数据与 fallback URL 的 host/path 形状，不含查询与凭据。
+        val session = PlaybackDeviceSession()
+        val repo = ContentRepository(playbackSession = session)
+        try {
+            val ids = args.filter { it.matches(Regex("[0-9]{1,30}")) }
+            val targets =
+                if (ids.isNotEmpty()) {
+                    ids
+                } else {
+                    listOfNotNull(
+                        repo.home().items.firstOrNull()?.id?.let { repo.detail(it).episodes.firstOrNull() },
+                    )
+                }
+            check(targets.isNotEmpty()) { "no targets" }
+            for (episode in targets) {
+                println("tab-fallback episode=$episode; tab=${tabProbe(repo.http, session, episode, tabBaseParams())}")
+                val model = tabModelRaw(repo.http, session, episode)
+                val fallback = model?.fallbackUrl()
+                println(
+                    "tab-fallback fallbackApi=" +
+                        (fallback?.let { Regex("https://([^/]+)(/[^?]*)").find(it)?.let { m -> "${m.groupValues[1]}${m.groupValues[2]}" } } ?: "MISSING"),
+                )
+                if (fallback != null && fallback.startsWith("https://"))
+                    println("tab-fallback legacy=${legacyProbe(repo.http, fallback)}")
+            }
+            val sessionB = PlaybackDeviceSession()
+            println(
+                "tab-fallback freshIdentity; episode=${targets.first()}; ${tabProbe(repo.http, sessionB, targets.first(), tabBaseParams())}"
+            )
+        } finally {
+            repo.http.connectionPool.evictAll()
+            repo.http.dispatcher.executorService.shutdown()
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--tab-episodes")) {
+        // 2026-11-02 探针后续：编码供给按内容锁定（bytevc1 剧集全档 bytevc1，bytevc2 剧集低档
+        // bytevc2 + bytevc1 1080P）。验证锁定粒度是剧还是集：同剧前 N 集逐集探 base 参数。
+        // 输出仅含档位元数据，不含地址与凭据。
+        val session = PlaybackDeviceSession()
+        val repo = ContentRepository(playbackSession = session)
+        try {
+            val seriesId =
+                args.firstOrNull { it.matches(Regex("[0-9]{1,30}")) }
+                    ?: error("用法: --tab-episodes <seriesId> [count]")
+            val count =
+                args.mapNotNull { it.toIntOrNull() }.maxOrNull() ?: 4
+            val detail = repo.detail(seriesId)
+            println("tab-episodes series=$seriesId; title=${detail.series.title}; episodes=${detail.episodes.size}")
+            for (episode in detail.episodes.take(count)) {
+                Thread.sleep(400)
+                println("tab-episodes episode=$episode; ${tabProbe(repo.http, session, episode, tabBaseParams())}")
+            }
+        } finally {
+            repo.http.connectionPool.evictAll()
+            repo.http.dispatcher.executorService.shutdown()
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--ladder")) {
+        // 正式链路探针：streamLadder = GET video_tab 失效时回退签名 POST multi_video_model。
+        // 输出仅含档位元数据，不含地址与凭据。
+        val idx = args.indexOf("--ladder")
+        val episodeId = args.getOrNull(idx + 1) ?: error("用法: --ladder <episodeId>")
+        val repository = ContentRepository()
+        try {
+            val ladder = repository.streamLadder(episodeId)
+            if (ladder.renditions.isEmpty()) {
+                println("ladder episode=$episodeId; result=EMPTY")
+            } else {
+                for (r in ladder.renditions) {
+                    println(
+                        "ladder episode=$episodeId; q=${r.quality}; codec=${r.codec}; " +
+                            "${r.width}x${r.height}"
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            println("ladder episode=$episodeId; error=${e.message?.take(150)}; trace=${(e as? EmptyPlaybackResponseException)?.detail.orEmpty()}")
+        } finally {
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--signmatrix")) {
+        // 2026-11-06 结论仲裁：main 注释称旧 POST 接口「带完整签名头也全空」，2026-11-05 实测
+        // 却是「带 x-gorgon/x-helios/x-medusa 签名 POST 恢复五档」，且 0.1.22 线上仍偶发空响应。
+        // 四形态同窗口交织对照（轮次按 form 展开使同一时间窗覆盖全部形态，避免时段波动误判）：
+        // get_unsigned（无签名 GET，2026-11-05 起被验签短路）/ get_signed（官方 0.1.22 主路径）/
+        // post_signed（官方 playbackRequest 形态，带 Cookie 与 x-ss-stub）/ post_playback
+        // （fork 备用形态，无 Cookie/stub，带 store-region 头）。末轮换全新身份复测，
+        // 区分「形态差异」与「身份屏蔽」。输出仅含档位元数据，不含地址与凭据。
+        val session = PlaybackDeviceSession()
+        val repo = ContentRepository(playbackSession = session)
+        val forms =
+            listOf(
+                "get_unsigned", "get_signed", "post_signed", "post_playback",
+                "post_nocookie", "post_nostub", "post_playback_v",
+            )
+        try {
+            val ids = args.filter { it.matches(Regex("[0-9]{1,30}")) }
+            val episodes =
+                if (ids.isNotEmpty()) {
+                    ids
+                } else {
+                    listOfNotNull(
+                        repo.home().items.getOrNull(0)?.id?.let { repo.detail(it).episodes.firstOrNull() },
+                        repo.home().items.getOrNull(1)?.id?.let { repo.detail(it).episodes.firstOrNull() },
+                    )
+                }
+            check(episodes.isNotEmpty()) { "用法: --signmatrix [episodeId...]（缺省取首页前两部剧的首集）" }
+            for (round in 1..3) {
+                val episode = episodes[(round - 1) % episodes.size]
+                for (form in forms) {
+                    println(
+                        "signmatrix round=$round; form=$form; episode=$episode; " +
+                            signedProbe(repo.http, session, form, episode),
+                    )
+                    Thread.sleep(2000)
+                }
+            }
+            val fresh = PlaybackDeviceSession()
+            for (form in forms) {
+                println(
+                    "signmatrix fresh; form=$form; episode=${episodes.first()}; " +
+                        signedProbe(repo.http, fresh, form, episodes.first()),
+                )
+                Thread.sleep(2000)
+            }
+        } finally {
+            repo.http.connectionPool.evictAll()
+            repo.http.dispatcher.executorService.shutdown()
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--novel-batch")) {
+        // 2026-11-02 逆向发现（红果 7.3.9.32 classes8）：官方 PlayerApiService.getVideoModelRx
+        // 现行使用 `POST /novel/player/video_model/v1/`（KMP 批量 body：biz_param +
+        // mixed_video_id_map），与已死的 multi_video_model 同族但从未实测。逐 host 探该路径
+        // 在 bytevc2 样本集上的供给，device_level 1/3 各一发。输出仅含档位元数据。
+        val session = PlaybackDeviceSession()
+        val repo = ContentRepository(playbackSession = session)
+        try {
+            val episodes = args.filter { it.matches(Regex("[0-9]{1,30}")) }
+            check(episodes.isNotEmpty()) { "用法: --novel-batch <episodeId> [episodeId2...]" }
+            for (level in listOf(1, 3)) {
+                for (host in PlayRetryPlan.hosts) {
+                    Thread.sleep(400)
+                    println(
+                        "novel-batch level=$level; host=${PlayRetryPlan.tag(host)}; " +
+                            novelBatchProbe(repo.http, session, host, level, episodes.take(1))
+                    )
+                }
+            }
+        } finally {
+            repo.http.connectionPool.evictAll()
+            repo.http.dispatcher.executorService.shutdown()
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--tab-ua")) {
+        // 2026-11-02 探针后续：bytevc2 供给按集锁定且参数无法改变。最后一条线索——服务端可能
+        // 按 UA 版本号推断客户端 VVC 能力（71532=7.3.5.32 自带 VVC 解码器），旧版本 UA 可能
+        // 回退 bytevc1 供给。逐个 UA 探同一集。输出仅含档位元数据，不含地址与凭据。
+        val session = PlaybackDeviceSession()
+        val repo = ContentRepository(playbackSession = session)
+        try {
+            val episode =
+                args.firstOrNull { it.matches(Regex("[0-9]{1,30}")) }
+                    ?: error("用法: --tab-ua <episodeId>")
+            val uas =
+                listOf(
+                    "71532" to
+                        "com.phoenix.read/71532 (Linux; U; Android 9; SM-N9860; Build/PQ3A.190705.10241111;tt-ok/3.12.13.20)",
+                    "65532" to
+                        "com.phoenix.read/65532 (Linux; U; Android 9; SM-N9860; Build/PQ3A.190705.10241111;tt-ok/3.12.13.20)",
+                    "62117" to
+                        "com.phoenix.read/62117 (Linux; U; Android 9; SM-N9860; Build/PQ3A.190705.10241111;tt-ok/3.12.13.20)",
+                    "65532-old-ok" to
+                        "com.phoenix.read/65532 (Linux; U; Android 9; SM-N9860; Build/PQ3A.190705.10241111;tt-ok/3.12.13.12)",
+                )
+            for ((label, ua) in uas) {
+                Thread.sleep(400)
+                println("tab-ua ua=$label; episode=$episode; ${tabProbe(repo.http, session, episode, tabBaseParams(), ua)}")
+            }
+        } finally {
+            repo.http.connectionPool.evictAll()
+            repo.http.dispatcher.executorService.shutdown()
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--soak")) {
+        // 长时间采样空响应窗口（issue #38/#41 后续观测）：每约 5 秒一轮 × 3 条路径（主 host
+        // 池化连接 / 主 host 新连接 / 备用 host hl 新连接），与线上重试策略及 --issue38 窗口
+        // 捕捉一致。统计窗口簇数、簇时长、簇内路径分歧与总空响应率，为恢复预算判据提供数据。
+        // 输出仅含计数与 host 代号，不打印地址与凭据。
+        val minutes =
+            args.getOrNull(args.indexOf("--soak") + 1)?.takeIf { !it.startsWith("--") }?.toIntOrNull()
+                ?: 45
+        val sessionA = PlaybackDeviceSession()
+        val repo = ContentRepository(playbackSession = sessionA)
+        try {
+            val keyword = "美人替嫁祁王"
+            val found = runCatching { repo.search(keyword) }.getOrElse { repo.searchAll(keyword) }
+            val series =
+                found.items.firstOrNull { it.title == "春色韫韫，美人替嫁祁王" }
+                    ?: found.items.firstOrNull { "美人替嫁祁王" in it.title }
+            checkNotNull(series) { "search=${found.items.size}; no match for $keyword" }
+            val detail = repo.detail(series.id)
+            val episode8 = detail.episodes.getOrNull(7) ?: detail.episodes.first()
+            println(
+                "soak series=${series.title}; id=${series.id}; episodes=${detail.episodes.size}; minutes=$minutes"
+            )
+            val deadline = System.currentTimeMillis() + minutes * 60_000L
+            var cycle = 0
+            var probes = 0
+            var empties = 0
+            var clusters = 0
+            var inCluster = false
+            var clusterStart = 0L
+            var clusterLast = 0L
+            var longestSpan = 0L
+            var escape = ""
+            while (System.currentTimeMillis() < deadline) {
+                cycle++
+                val marks =
+                    listOf(
+                            "pooled" to
+                                playerProbe(repo.http, sessionA, episode8, 1, PLAYER_HOST_PRIMARY),
+                            "fresh" to
+                                playerProbe(repo.http, sessionA, episode8, 1, PLAYER_HOST_PRIMARY, fresh = true),
+                            "altHost" to
+                                playerProbe(repo.http, sessionA, episode8, 1, PLAYER_HOST_FALLBACKS.first(), fresh = true),
+                        )
+                        .map { (label, result) -> label to result.contains("EMPTY") }
+                probes += marks.size
+                val now = System.currentTimeMillis()
+                val bad = marks.filter { it.second }.map { it.first }
+                val good = marks.filterNot { it.second }.map { it.first }
+                empties += bad.size
+                if (bad.isNotEmpty()) {
+                    if (!inCluster) {
+                        inCluster = true
+                        clusterStart = now
+                        escape = ""
+                        clusters++
+                    }
+                    clusterLast = now
+                    // 同一轮内「部分路径空、部分路径通」即路径分歧：记下第一条逃逸路径。
+                    if (good.isNotEmpty() && escape.isEmpty()) escape = good.first()
+                    println(
+                        "soak window; cycle=$cycle; empty=${bad.joinToString(",")}; ok=${good.joinToString(",")}"
+                    )
+                } else if (inCluster) {
+                    inCluster = false
+                    val span = clusterLast - clusterStart
+                    if (span > longestSpan) longestSpan = span
+                    println(
+                        "soak windowEnd; cluster=$clusters; spanMs=$span; escape=${escape.ifEmpty { "none-observed" }}"
+                    )
+                }
+                if (cycle % 10 == 0)
+                    println("soak progress; cycle=$cycle; clusters=$clusters; empty=$empties/$probes")
+                Thread.sleep(3000)
+            }
+            val spanText =
+                if (inCluster) "ongoingSpanMs=${System.currentTimeMillis() - clusterStart}"
+                else "longestSpanMs=$longestSpan"
+            val rate = if (probes > 0) "%.1f%%".format(java.util.Locale.US, empties * 100.0 / probes) else "n/a"
+            println(
+                "soak summary; minutes=$minutes; cycles=$cycle; probes=$probes; empty=$empties; rate=$rate; clusters=$clusters; $spanText"
+            )
+        } finally {
+            repo.http.connectionPool.evictAll()
+            repo.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--official-qr-login")) {
+        try {
+            val login = WebLogin(repository.http)
+            val qr = login.qr()
+            java.io.File("/tmp/hongguotv-official-login.png").writeBytes(qr.image)
+            println(
+                "officialQrReady=true; image=/tmp/hongguotv-official-login.png; expiresIn=${qr.expiresIn}"
+            )
+            val deadline = System.currentTimeMillis() + 180_000
+            while (System.currentTimeMillis() < deadline) {
+                Thread.sleep(3000)
+                if (!login.poll()) continue
+                println("officialWebLogin=true")
+                val web = login.credentials()
+                val client = CloudAccountClient(repository.http)
+                val device = checkNotNull(client.registerDevice()) { "Device registration failed" }
+                val account = web.copy(deviceId = device.deviceId, installId = device.installId)
+                val profile = client.profile(account)
+                println("mobileAccountVerified=true; idPresent=${profile.id.isNotBlank()}")
+                val history = client.history(account)
+                println("cloudHistoryLoaded=true; items=${history.size}")
+                return
+            }
+            println("qrExpired=true")
+        } catch (error: Exception) {
+            println("loginTestFailed=${error.message?.take(180)}")
+        } finally {
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--account-register")) {
+        try {
+            val registered = CloudAccountClient(repository.http).registerDevice()
+            check(registered != null) { "Account device registration rejected" }
+            println("accountDeviceRegistered=true; credentialsRequested=false; smsSent=false")
+        } finally {
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--search-all")) {
+        try {
+            val keyword = args.getOrNull(args.indexOf("--search-all") + 1) ?: "大佬"
+            for (page in 1..2) {
+                val result = repository.searchAll(keyword, page)
+                println(
+                    "allSearchPage=$page; items=${result.items.size}; hasMore=${result.hasMore}; titles=${result.items.take(5).joinToString { it.title }}"
+                )
+                if (!result.hasMore) break
+            }
+        } finally {
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    if (args.contains("--ranking")) {
+        try {
+            val first = repository.comicRanking()
+            val metadata = checkNotNull(first.ranking)
+            check(first.items.isNotEmpty())
+            val seen = mutableSetOf<String>()
+            for (pageNumber in
+                listOf(1, 2, metadata.totalPages).distinct().filter { it <= metadata.totalPages }) {
+                val result = if (pageNumber == 1) first else repository.comicRanking(pageNumber)
+                val ranking = checkNotNull(result.ranking)
+                check(result.items.isNotEmpty() && result.items.none { it.id in seen })
+                seen.addAll(result.items.map { it.id })
+                val ranks = result.items.map { checkNotNull(ranking.positions[it.id]).rank }
+                check(
+                    ranks.all { it != null && it > 0 } &&
+                        ranks.filterNotNull().zipWithNext().all { (a, b) -> a < b }
+                )
+                check(result.items.all { ranking.positions[it.id]!!.heat.isNotBlank() })
+                check(result.hasMore == (pageNumber < ranking.totalPages))
+                println(
+                    "rankingPage=$pageNumber/${ranking.totalPages}; items=${result.items.size}; ranks=${ranks.first()}..${ranks.last()}; firstHeat=${ranking.positions[result.items.first().id]!!.heat}; updated=${ranking.updatedText}"
+                )
+            }
+        } finally {
+            repository.http.connectionPool.evictAll()
+            repository.http.dispatcher.executorService.shutdown()
+        }
+        return
+    }
+    val type = if (args.contains("--comic")) ContentType.COMIC else ContentType.SHORT
+    val keyword = if (type == ContentType.COMIC) "修仙" else "总裁"
+    val search = repository.search(keyword, type = type)
+    println("search=${search.items.size}; hasMore=${search.hasMore}")
+    if (type == ContentType.COMIC && search.hasMore) {
+        val next = repository.search(keyword, 2, type)
+        println(
+            "searchPage2=${next.items.size}; overlap=${search.items.map { it.id }.intersect(next.items.map { it.id }.toSet()).size}"
+        )
+    }
+    val home = repository.home(type = type)
+    println("type=${type.label}; home=${home.items.size}; hasMore=${home.hasMore}")
+    if (type == ContentType.COMIC) {
+        val next = repository.home(2, type)
+        println(
+            "homePage2=${next.items.size}; overlap=${home.items.map { it.id }.intersect(next.items.map { it.id }.toSet()).size}"
+        )
+    }
+    val detail =
+        repository.detail(
+            args.firstOrNull { it.matches(Regex("[0-9]{1,30}")) } ?: home.items.first().id
+        )
+    println("detail=${detail.series.title}; episodes=${detail.episodes.size}")
+    val stream = repository.stream(detail.episodes.first())
+    RemoteVideo(repository.http, stream).use { remote ->
+        remote.prepare()
+        val first = remote.read(0, 1024 * 1024)
+        val tail = remote.read((remote.total - 65536).coerceAtLeast(0), 65536)
+        println(
+            "quality=${stream.quality}; total=${remote.total}; first=${first.size}; tail=${tail.size}; header=${String(first,4,4)}"
+        )
+        if (args.contains("--save")) java.io.File("/tmp/hongguo-kotlin-first.mp4").writeBytes(first)
+    }
+    repository.http.connectionPool.evictAll()
+    repository.http.dispatcher.executorService.shutdown()
+}
+
+private const val PLAYER_HOST_PRIMARY = "api5-normal-sinfonlineb.fqnovel.com"
+
+private val PLAYER_HOST_FALLBACKS =
+    listOf(
+        "api5-normal-hl.fqnovel.com",
+        "api5-normal-lf.fqnovel.com",
+        "api5-normal-sinfonlinec.fqnovel.com",
+    )
+
+/**
+ * 播放信息接口单发探测：请求构造与 ContentRepository.streamLadder 完全一致，但不做内部重试。
+ * 输出仅含 HTTP 状态、错误码、档位元数据与本机时钟偏差，不打印签名查询、Cookie 或媒体地址。
+ */
+private fun playerProbe(
+    http: OkHttpClient,
+    session: PlaybackDeviceSession,
+    episodeId: String,
+    level: Int,
+    host: String,
+    fresh: Boolean = false,
+): String {
+    val identity = session.profile(http)
+    val payload =
+        """{"biz_param":{"detail_page_version":0,"device_level":$level,"disable_digg_stat":false,"need_all_video_definition":true,"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":1024},"mixed_video_id_map":{"1004":${org.json.JSONArray(listOf(episodeId))}}}"""
+            .toByteArray()
+    val query =
+        Signer.encode(identity.values + ("_rticket" to System.currentTimeMillis().toString()))
+    val request =
+        okhttp3.Request.Builder()
+            .url("https://$host/novel/player/multi_video_model/v1/?$query")
+            .header(
+                "User-Agent",
+                "com.phoenix.read/71532 (Linux; U; Android 9; SM-N9860; Build/PQ3A.190705.10241111;tt-ok/3.12.13.20)",
+            )
+            .header("Accept", "application/json; charset=utf-8,application/x-protobuf")
+            .apply {
+                if (identity.cookie.isNotBlank()) header("Cookie", identity.cookie)
+                // 强制每发新建 TCP+TLS，避免连接池把重试粘在同一个后端节点上。
+                if (fresh) header("Connection", "close")
+            }
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+    return try {
+        RequestScope.execute(http.newCall(request)) { response ->
+            val skew =
+                response.header("Date")?.let {
+                    val format =
+                        java.text.SimpleDateFormat(
+                            "EEE, dd MMM yyyy HH:mm:ss 'GMT'",
+                            java.util.Locale.US,
+                        )
+                    format.timeZone = java.util.TimeZone.getTimeZone("GMT")
+                    format.parse(it)?.let { parsed -> (System.currentTimeMillis() - parsed.time) / 1000 }
+                }
+            val body = response.body?.string().orEmpty()
+            if (body.isBlank()) return@execute "http=${response.code}; body=EMPTY; skewSec=$skew"
+            val json = org.json.JSONObject(body)
+            val code = json.optInt("Code", json.optInt("code", 0))
+            val data = json.optJSONObject("data")
+            val row = data?.optJSONObject(episodeId)
+            val model =
+                row?.opt("video_model")?.let { value ->
+                    runCatching {
+                        (value as? org.json.JSONObject) ?: org.json.JSONObject(value.toString())
+                    }
+                        .getOrNull()
+                }
+            val renditions =
+                model?.optJSONArray("video_list")?.objects().orEmpty().mapNotNull { entry ->
+                    val meta = entry.optJSONObject("video_meta") ?: return@mapNotNull null
+                    "${meta.optString("codec_type")}/${meta.optString("definition")}/${meta.optInt("vwidth")}x${meta.optInt("vheight")}"
+                }
+            "http=${response.code}; code=$code; rows=${data?.length() ?: 0}; renditions=${renditions.joinToString(",")}; skewSec=$skew"
+        }
+    } catch (problem: Exception) {
+        "error=${problem.javaClass.simpleName}: ${problem.message?.take(80)}"
     }
 }
 
-private fun run(args: Array<String>, report: ProbeReport) {
-    val repository=ContentRepository()
-    val say = report::line
-
-    // Re-measures the signed App search endpoint, the one path that could have lifted the ten-row
-    // ceiling on the public page.
-    //
-    // Measured 2026-10-18: it answers HTTP 200 with a zero-byte body for every parameter shape
-    // tried - 8 GET and 5 POST variants across 3 hosts and 6 candidate paths, all of the others
-    // 404 outright - while video_model/v1/ returns ~24 KB of code=0 in the same process. An empty
-    // search body is therefore the endpoint refusing us, not a wrong parameter, a stale device
-    // identity or a broken signature. That is why [CatalogueIndex] exists.
-    //
-    // The control is not optional. Both endpoints answer 200, and a banned fingerprint is also a
-    // 200 with an empty body, so without a known-good request in the same run there is nothing to
-    // tell "refused" apart from "we got blocked".
-    if(args.contains("--appsearch")) {
-        val signer=Signer()
-        val keyword=args.firstOrNull { !it.startsWith("--") } ?: "总裁"
-        val http=repository.http
-
-        fun call(label: String,url: String,headers: Map<String,String>,body: ByteArray?) {
-            try {
-                val request=okhttp3.Request.Builder().url(url)
-                headers.forEach { (k,v) -> request.header(k,v) }
-                body?.let { request.post(it.toRequestBody("application/json; charset=utf-8".toMediaType())) }
-                val bytes=http.newCall(request.build()).execute().use { response -> readBody(response) }
-                say("[$label] bytes=${bytes.size} :: ${String(bytes,0,minOf(160,bytes.size)).replace(Regex("\\s+")," ")}")
-            } catch(e: Exception) {
-                say("[$label] FAILED ${e.javaClass.simpleName}: ${e.message?.take(110)}")
-            }
-        }
-
-        fun control(): String {
-            val sample=repository.home(1,ContentType.SHORT).items.firstOrNull() ?: return "no catalogue row"
-            val episode=repository.detail(sample.id).episodes.firstOrNull() ?: return "no episode id"
-            val payload="""{"biz_param":{"detail_page_version":0,"device_level":3,"disable_digg_stat":false,"need_all_video_definition":true,"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":1024},"video_id":"$episode"}""".toByteArray()
-            val signed=signer.sign(ContentRepository.VIDEO_MODEL_API,VendorConstants.newDevice(),payload)
-            call("control video_model",signed.url,signed.headers,payload)
-            return repository.stream(sample.id,episode).let { "stream OK ${it.quality}" }
-        }
-        say("control: ${control()}")
-
-        val base="https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/search/tab/v/"
-        // The url and the headers must come from one signing pass: x-medusa embeds the device_id
-        // that is also in the query, and a mismatch makes the server drop the response silently.
-        val getSigned=signer.sign(base,VendorConstants.newDevice().toMutableMap().apply { put("query",keyword) })
-        call("GET query",getSigned.url,getSigned.headers,null)
-        val body="""{"query":"$keyword","offset":0,"count":20}""".toByteArray()
-        val postSigned=signer.sign(base,VendorConstants.newDevice(),body)
-        call("POST body",postSigned.url,postSigned.headers,body)
-
-        say("control again: ${control()}")
-        http.connectionPool.evictAll(); http.dispatcher.executorService.shutdown()
-        return
-    }
-
-    // Reproduces one keyword through the exact code path the TV app uses, with and without the
-    // local index. A user report of 「搜不到某剧」 is only decidable by running the real search():
-    // the site answers every keyword with ten rows, so "no results" and "the wrong ten rows" look
-    // identical on screen.
-    //
-    // --search=<keyword> prints, for the server alone and for server+index:
-    //   - what the local index holds for the word (this is the part that can silently miss a show
-    //     that the site itself lists in its search results but not in any browsable catalogue)
-    //   - whether the server's rows mention the word, and where the exact match lands in the page
-    if(args.any { it.startsWith("--search=") }) {
-        val keyword=args.first { it.startsWith("--search=") }.removePrefix("--search=")
-        try {
-            val server=repository.search(keyword)
-            say("关键词：$keyword")
-            say("仅服务端：${server.items.size} 条，matched=${server.matchedCount}，total=${server.totalHits}")
-            server.items.forEachIndexed { i,row -> say("  #${i+1} ${row.id} ${row.title}") }
-
-            val walk=CatalogueBuilder(repository).build()
-            val index=CatalogueIndex(walk.shows)
-            val (local,fuzzy)=index.searchAllowingTypo(keyword)
-            say("全库索引：${index.size} 部，本地命中=${local.size}（fuzzy=$fuzzy），目录页里有吗=${local.any { it.title.contains(keyword) }}")
-            val merged=repository.search(keyword,1,ContentType.SHORT,index)
-            say("合并后第1页：${merged.items.size} 条，hasMore=${merged.hasMore}，matched=${merged.matchedCount}，total=${merged.totalHits}")
-            merged.items.forEachIndexed { i,row -> say("  #${i+1} ${row.id} ${row.title}") }
-            val exact=merged.items.indexOfFirst { it.title.contains(keyword) }
-            say(if(exact>=0) "精确命中在第 ${exact+1} 条" else "精确命中不在第 1 页里")
-        } finally {
-            repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown()
-        }
-        return
-    }
-
-    // End-to-end proof for the local catalogue index: walk everything, then search it. Prints the
-    // size of the index on disk too, because the ceiling that matters on a low-end box is whether
-    // the JSON still fits the preference file and the 7-day cache.
-    if(args.contains("--indexresume")) {
-        // Stops the walk partway, stores the bookmark, and walks again from it. This is the
-        // failure the whole resumable branch exists for: on a projector the 102 serial requests
-        // outlast one session, so an index that cannot resume never finishes and is never worth
-        // storing. --indexresume <pages> says how many pages the first pass is allowed.
-        val stopAfter=args.getOrNull(args.indexOf("--indexresume")+1)?.toIntOrNull() ?: 6
-        try {
-            val started=System.currentTimeMillis()
-            var pages=0
-            val first=CatalogueBuilder(repository).build(onPage={ pages++ },isCancelled={ pages>=stopAfter })
-            val firstElapsed=(System.currentTimeMillis()-started)/1000
-            say("第一趟：${first.shows.size} 部，用时 ${firstElapsed}s，断点 ${first.cursor}，已完成 ${first.done.map { it.storedValue }}${if(first.gaps.isEmpty()) "" else "，未取到 ${first.gaps.joinToString("；")}"}")
-
-            val json=CatalogueIndexDisk.encode(first.shows,first.routes,first.cursor,first.done,System.currentTimeMillis())
-            val saved=checkNotNull(CatalogueIndexDisk.decode(json,System.currentTimeMillis())) { "断点没能落盘" }
-
-            val resumedAt=System.currentTimeMillis()
-            val again=CatalogueBuilder(repository).build(resume=saved.cursor,done=saved.done)
-            say("第二趟：只新增 ${again.shows.size} 部，用时 ${(System.currentTimeMillis()-resumedAt)/1000}s -> 合计 ${(first.shows+again.shows).size} 部，断点 ${again.cursor}，complete=${again.complete}")
-
-            val together=CatalogueIndex(first.shows+again.shows)
-            val q="总裁"
-            val full=repository.search(q,1,ContentType.SHORT,together)
-            say("续建后搜「$q」：本地命中 ${together.search(q,400).size}，第1页 ${full.items.size} 条，hasMore=${full.hasMore}，total=${full.totalHits}")
-        } finally {
-            repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown()
-        }
-        return
-    }
-
-    if(args.contains("--index")) {
-        try {
-            val started=System.currentTimeMillis()
-            var last=0
-            val walk=CatalogueBuilder(repository).build(onPage={ step ->
-                if(step.total-last>=400) { last=step.total; say("  ... 已收录 ${step.total} 部，用时 ${(System.currentTimeMillis()-started)/1000}s") }
-            })
-            val entries=walk.shows
-            say("索引建完：本轮 ${entries.size} 部，用时 ${(System.currentTimeMillis()-started)/1000}s，断点 ${walk.cursor}，已完成 ${walk.done.map { it.storedValue }}${if(walk.gaps.isEmpty()) "" else "，未取到 ${walk.gaps.joinToString("；")}"}")
-            // 带标签的索引，才是应用真正用的那一个：没标签的索引里每一行都算「哪边都算」，
-            // 分档的数字会全等于全库。
-            val index=CatalogueIndex(entries,walk.routes)
-            for(q in listOf("大明","总裁","雾锁情迷","修仙","庆余年第二季")) {
-                val serverOnly=repository.search(q)
-                val merged=repository.search(q,1,ContentType.SHORT,index)
-                say("  「$q」 本地命中=${index.search(q,5000).size} | 服务端=${serverOnly.items.size} 条 matched=${serverOnly.matchedCount} | 合并后第1页=${merged.items.size} hasMore=${merged.hasMore} matched=${merged.matchedCount} total=${merged.totalHits}")
-            }
-            // 错字：站内剧名打错一个字仍要能找到，且要标记成容错。
-            for(q in listOf("雾锁请迷","首夫娇娘","谁让这个文盲修仙的")) {
-                val (hits,fuzzy)=index.searchAllowingTypo(q)
-                say("  错字「$q」 fuzzy=$fuzzy 命中=${hits.size} top=${hits.take(3).map { it.title }}")
-            }
-            val json=CatalogueIndexDisk.encode(entries,walk.routes,walk.cursor,walk.done,System.currentTimeMillis())
-            val decoded=CatalogueIndexDisk.decode(json,System.currentTimeMillis())
-            say("磁盘：${json.length} 字符（上限 1500000），解码后 ${decoded?.size} 部，断点 ${decoded?.cursor}，回搜雾锁情迷 -> ${decoded?.index?.search("雾锁情迷")?.firstOrNull()?.title}")
-            // 「随便看看」按分类翻页，两个档各自从自己的首页开始 —— 分类按钮全靠这个。
-            for(type in ContentType.entries) {
-                val total=decoded?.index?.sizeOf(type) ?: 0
-                val first=decoded?.index?.browse(0,6,type).orEmpty().map { it.title }
-                val pageSize=ContentRepository.SEARCH_PAGE_SIZE
-                say("  ${type.label}：$total 部 -> ${(total+pageSize-1)/pageSize} 页，首屏 ${first.joinToString("、")}")
-            }
-            // 分档之后，每条货架各有多少部才是真正要看的数字：漫剧这一档是 comic-drama + ai-drama。
-            for(route in Route.entries) {
-                val count=entries.indices.count { walk.routes.getOrNull(it)==route }
-                say("  ${route.categorySlug}（${route.label} -> ${route.type.label}）：$count 部")
-            }
-            // 题材词在两档之间的分布 —— 「分开搜」存在的理由，数字得跟着索引走，不能写死在注释里。
-            for(q in listOf("都市","穿越","重生","总裁","修仙")) {
-                val all=index.search(q,5000).size
-                val short=index.search(q,5000,ContentType.SHORT).size
-                val comic=index.search(q,5000,ContentType.COMIC).size
-                say("  题材「$q」：全库 $all 部（真人剧 $short，漫剧 $comic）")
-            }
-        } finally {
-            repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown()
-        }
-        return
-    }
-
-    // How long a signed stream URL stays usable.
-    //
-    // The next episode is now prepared while the current one is still playing, so the URL it holds
-    // was signed a whole episode ago - and longer still if the user paused. If the CDN stops serving
-    // that URL before the next episode starts, the prepared episode fails, the user sees a loading
-    // step anyway, and this time with an error on top. The prepared resource's own lifetime (see
-    // PrefetchPolicy.TTL_MS) has to stay under the URL's real one, so measure it instead of guessing.
-    //
-    // --urllife [minutes] resolves one URL and then asks for its first kilobyte every minute, the way
-    // the player does, until the answer stops being 206. The first non-206 is the cliff.
-    if(args.contains("--urllife")) {
-        val minutes=args.getOrNull(args.indexOf("--urllife")+1)?.toIntOrNull() ?: 30
-        try {
-            val sample=repository.home(1,ContentType.SHORT).items.firstOrNull() ?: error("首页没有剧集")
-            val episode=repository.detail(sample.id).episodes.firstOrNull() ?: error("没有分集")
-            val stream=repository.stream(sample.id,episode)
-            say("取到地址：${sample.title} 画质=${stream.quality}")
-            val started=System.currentTimeMillis()
-            var alive=true
-            for(minute in 0..minutes) {
-                val age=(System.currentTimeMillis()-started)/1000
-                val answer=runCatching {
-                    val request=okhttp3.Request.Builder().url(stream.url)
-                        .header("User-Agent",VendorConstants.VIDEO_UA)
-                        .header("Referer","https://novel.snssdk.com/")
-                        .header("Range","bytes=0-1023")
-                        .header("Accept-Encoding","identity").build()
-                    repository.http.newCall(request).execute().use { response -> response.code to (response.body?.bytes()?.size ?: 0) }
-                }.getOrElse { (0 to 0) }
-                say("t=${age}s http=${answer.first} bytes=${answer.second}")
-                if(answer.first!=206) { alive=false; break }
-                Thread.sleep(60_000)
-            }
-            say(if(alive) "URL 在 $minutes 分钟内一直是 206" else "URL 在 ${(System.currentTimeMillis()-started)/1000}s 之后不再返回 206")
-        } finally {
-            repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown()
-        }
-        return
-    }
-
-    if(args.contains("--ranking")) {
-        try {
-            // 两档都量：真人剧档一个榜，漫剧档两个榜合成一张。名次必须连续且递增 ——
-            // 合成后的名次是这一档自己的热度序，不是两个榜各自的第几名。
-            for(type in ContentType.entries) {
-                val list=repository.rankingList(type)
-                val metadata=checkNotNull(HotRank.page(list,1,18).ranking)
-                check(list.items.isNotEmpty())
-                val seen=mutableSetOf<String>()
-                for(pageNumber in listOf(1,2,metadata.totalPages).distinct().filter { it<=metadata.totalPages }) {
-                    val result=HotRank.page(list,pageNumber,18)
-                    val ranking=checkNotNull(result.ranking)
-                    check(result.items.isNotEmpty() && result.items.none { it.id in seen })
-                    seen.addAll(result.items.map { it.id })
-                    val ranks=result.items.map { checkNotNull(ranking.positions[it.id]).rank }
-                    check(ranks.all { it!=null && it>0 } && ranks.filterNotNull().zipWithNext().all { (a,b) -> a<b })
-                    check(result.items.all { ranking.positions[it.id]!!.heat.isNotBlank() })
-                    check(result.hasMore==(pageNumber<ranking.totalPages))
-                    val heats=result.items.map { HotRank.heatValue(ranking.positions[it.id]!!.heat) }
-                    say("${type.label}榜 page=$pageNumber/${ranking.totalPages}; items=${result.items.size}; ranks=${ranks.first()}..${ranks.last()}; heat=${heats.filterNotNull().firstOrNull()}..${heats.filterNotNull().lastOrNull()}; first=${result.items.first().title}; updated=${ranking.updatedText}")
-                }
-            }
-        } finally {
-            repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown()
-        }
-        return
-    }
-    // Browsing alone does not prove a catalogue is watchable, so probe playback on its own and
-    // keep going after a failure: a catalogue that lists episodes but cannot stream any of them
-    // must not ship as a browse tab.
-    if(args.any { it.startsWith("--play=") }) {
-        val slug=args.first { it.startsWith("--play=") }.removePrefix("--play=")
-        val route=Route.entries.singleOrNull { it.categorySlug==slug }
-        require(route!=null) { "未知分类 $slug，可用：${Route.entries.joinToString("、") { it.categorySlug }}" }
-        try {
-            var ok=0; var bad=0
-            val ids=repository.routePage(1,route).items.map { it.id }
-            for(id in ids.take(8)) {
-                try {
-                    val detail=repository.detail(id)
-                    val stream=repository.stream(detail.series.id,detail.episodes.first())
-                    say("streamUrl=${stream.url}")
-                    RemoteVideo(repository.http,stream).use { remote ->
-                        remote.prepare(); val head=remote.read(0,1024*1024)
-                        ok++; say("play OK  $id ${detail.series.title} 集数=${detail.episodes.size} 画质=${stream.quality} 字节=${head.size}")
-                    }
-                } catch(e: Exception) {
-                    bad++; say("play FAIL $id ${e.javaClass.simpleName}: ${e.message?.take(90)}")
-                }
-            }
-            say("playSummary catalog=$slug 成功=$ok 失败=$bad")
-        } finally {
-            repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown()
-        }
-        return
-    }
-
-    // Asks whether one specific episode of one specific show can actually be played.
-    //
-    // The site's search names two different shows under one title (measured 2026-10-23:
-    // 《亲姐是末世女主,我才是苟王》 exists as a 126-episode entry and as a 341-episode one,
-    // with different stories and different episode lists). The catalogue pages carry
-    // neither, so only the search reaches them. Whether an episode streams is a different
-    // question from whether the site lists it, and the answer decides whether the search
-    // should surface the second one at all.
-    //
-    // --stream=<series_id>,<video_id> asks that question for one episode.
-    if(args.any { it.startsWith("--stream=") }) {
-        val spec=args.first { it.startsWith("--stream=") }.removePrefix("--stream=").split(",")
-        require(spec.size==2) { "用法：--stream=<series_id>,<video_id>" }
-        val seriesId=spec[0].trim(); val videoId=spec[1].trim()
-        try {
-            val detail=repository.detail(seriesId)
-            say("title=${detail.series.title} 集数=${detail.episodes.size} 首集=${detail.episodes.firstOrNull()} 末集=${detail.episodes.lastOrNull()}")
-            say("要问的分集在不在这一部的分集表里：${videoId in detail.episodes}")
-            val stream=repository.stream(seriesId,videoId)
-            say("streamUrl=${stream.url}")
-            RemoteVideo(repository.http,stream).use { remote ->
-                remote.prepare(); val head=remote.read(0,1024*1024)
-                say("play OK  $seriesId/$videoId 画质=${stream.quality} 字节=${head.size}")
-            }
-        } catch(e: Exception) {
-            say("play FAIL $seriesId/$videoId ${e.javaClass.simpleName}: ${e.message?.take(120)}")
-        } finally {
-            repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown()
-        }
-        return
-    }
-
-    // Walks every route end to end: two pages, a detail fetch and a real CDN byte read each.
-    // This is the only way to prove the named routes are genuinely distinct and playable.
-    if(args.contains("--catalogs")) {
-        try {
-            val seen=mutableMapOf<String,MutableSet<String>>()
-            for(route in Route.entries) {
-                val first=repository.routePage(1,route)
-                check(first.items.isNotEmpty()) { "${route.label} 首页没有返回剧集" }
-                val second=repository.routePage(2,route)
-                val overlap=first.items.map { it.id }.intersect(second.items.map { it.id }.toSet())
-                check(overlap.isEmpty()) { "${route.label} 第1页和第2页重复: $overlap" }
-                check(first.hasMore) { "${route.label} 首页没有给出下一页" }
-                val detail=repository.detail(args.firstOrNull { it.matches(Regex("[0-9]{1,30}")) } ?: first.items.first().id)
-                check(detail.episodes.isNotEmpty()) { "${route.label} ${detail.series.title} 没有分集" }
-                val stream=repository.stream(detail.series.id,detail.episodes.first())
-                RemoteVideo(repository.http,stream).use { remote ->
-                    remote.prepare(); val head=remote.read(0,1024*1024)
-                    check(head.size>0) { "${route.label} ${detail.series.title} 拉不到视频字节" }
-                    seen.getOrPut(route.categorySlug){mutableSetOf()}.addAll(first.items.map { it.id })
-                    say("catalog=${route.categorySlug}(${route.label} -> ${route.type.label}); p1=${first.items.size}; p2=${second.items.size}; episodes=${detail.episodes.size}; quality=${stream.quality}; bytes=${head.size}; first=${detail.series.title}")
-                }
-            }
-            // Equal page sizes prove nothing about identity; only shared ids do.
-            val keys=seen.keys.toList()
-            for(i in keys.indices) for(j in i+1 until keys.size) {
-                val shared=seen.getValue(keys[i]).intersect(seen.getValue(keys[j]))
-                check(shared.isEmpty()) { "${keys[i]} 与 ${keys[j]} 共享剧集: $shared" }
-            }
-            say("catalogsOk=${seen.entries.joinToString { "${it.key}:${it.value.size}" }}")
-        } finally {
-            repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown()
-        }
-        return
-    }
-    // Whether the platform still serves danmaku for a short drama, and under which signature.
-    //
-    // The comment endpoint is not the player endpoint: it wants `comment-source`/`server-channel`
-    // and an empty `x-ss-stub`, and the reference danmu client signs it with metasec-style
-    // X-Argus/X-Gorgon while this project signs with the drpys-style one. Every shape is tried
-    // in one run instead of guessing, and a known-good player request rides along as the control:
-    // a banned fingerprint also answers HTTP 200 with an empty body, so "refused" and "we got
-    // blocked" look identical without it.
-    if(args.contains("--danmu")) {
-        val signer=Signer()
-        fun call(label: String,url: String,headers: Map<String,String>,body: ByteArray?): ByteArray {
-            return try {
-                val request=okhttp3.Request.Builder().url(url)
-                headers.forEach { (k,v) -> request.header(k,v) }
-                body?.let { request.post(it.toRequestBody("application/json; charset=utf-8".toMediaType())) }
-                val bytes=repository.http.newCall(request.build()).execute().use { response -> readBody(response) }
-                say("[$label] bytes=${bytes.size} :: ${String(bytes,0,minOf(200,bytes.size)).replace(Regex("\\s+")," ")}")
-                bytes
-            } catch(e: Exception) {
-                say("[$label] FAILED ${e.javaClass.simpleName}: ${e.message?.take(110)}")
-                ByteArray(0)
-            }
-        }
-        try {
-            val sample=repository.home(1,ContentType.SHORT).items.firstOrNull() ?: error("首页没有剧集")
-            val detail=repository.detail(sample.id)
-            val vid=detail.episodes.firstOrNull() ?: error("没有分集")
-            val seriesId=detail.series.id
-            say("样本：${detail.series.title} series=$seriesId vid=$vid 集数=${detail.episodes.size}")
-
-            // The control: the very same signer that resolves a playable URL for this episode.
-            val modelPayload="""{"biz_param":{"detail_page_version":0,"device_level":3,"disable_digg_stat":false,"need_all_video_definition":true,"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":1024},"video_id":"$vid"}""".toByteArray()
-            val modelSigned=signer.sign(ContentRepository.VIDEO_MODEL_API,VendorConstants.newDevice(),modelPayload)
-            call("control video_model",modelSigned.url,modelSigned.headers,modelPayload)
-
-            val body=JSONObject()
-                .put("comment_source",601).put("server_channel",1000)
-                .put("group_id",vid).put("group_type",30).put("comment_type",20).put("sort",1)
-                .put("business_param",JSONObject()
-                    .put("book_id",seriesId).put("start_offset_time",0)
-                    .put("playlet_item_duration",600000)
-                    .put("need_danmaku_guide_type",JSONArray(listOf(1,3,4,2))))
-                .put("count",90).put("cursor","").put("aid",8662).put("compliance_status",0)
-                .toString().toByteArray()
-            val commentApi="https://api5-normal-sinfonlineb.fqnovel.com/novel/commentapi/comment/list/$vid/v1/"
-
-            val base=mapOf("comment-source" to "601","server-channel" to "1000")
-            // A: signed, empty x-ss-stub (what the reference client sends)
-            val signedEmpty=signer.sign(commentApi,VendorConstants.newDevice(),body)
-            val answer=call("A signed stub-empty",signedEmpty.url,signedEmpty.headers+base+mapOf("x-ss-stub" to ""),body)
-            // What a danmaku row actually looks like, so the renderer is written against the real
-            // shape rather than against the reference client's idea of it.
-            if(answer.isNotEmpty()) {
-                runCatching {
-                    val json=JSONObject(String(answer))
-                    val data=json.optJSONObject("data") ?: error("no data")
-                    val list=data.optJSONArray("data_list")
-                    val info=data.optJSONObject("common_list_info")
-                    val extra=data.optJSONObject("extra")
-                    say("danmaku: 本页 ${list?.length() ?: 0} 条, has_more=${info?.optBoolean("has_more")}, total=${info?.optInt("total")}, next=${extra?.optInt("next_query_danmaku_list_time")}")
-                    for(i in 0 until minOf(6,list?.length() ?: 0)) {
-                        val item=list!!.optJSONObject(i) ?: continue
-                        val comment=item.optJSONObject("comment")
-                        val text=comment?.optJSONObject("common")?.optJSONObject("content")?.optString("text").orEmpty()
-                        val offset=comment?.optJSONObject("expand")?.optLong("offset_time") ?: -1L
-                        val digg=comment?.optJSONObject("stat")?.optInt("digg_count") ?: 0
-                        say("  [$i] ${offset}ms digg=$digg $text")
-                    }
-                }.onFailure { say("解析弹幕失败: ${it.message}") }
-            }
-            // B: signed, the signer's own MD5 x-ss-stub
-            val signedStub=signer.sign(commentApi,VendorConstants.newDevice(),body)
-            call("B signed stub-md5",signedStub.url,signedStub.headers+base,body)
-            // C: unsigned - if this is the one that works, the endpoint does not check signatures
-            val plain=linkedMapOf(
-                "iid" to "4439167111854618","device_id" to "4439167111850522","ac" to "wifi",
-                "channel" to "update_64","aid" to "8662","app_name" to "novelread",
-                "version_code" to "71332","version_name" to "7.1.3.32","device_platform" to "android",
-                "os" to "android","ssmix" to "a","device_type" to "25053RT47C","device_brand" to "Redmi",
-                "language" to "zh","os_api" to "36","os_version" to "16",
-                "manifest_version_code" to "71332","resolution" to "1280*2772","dpi" to "520",
-                "update_version_code" to "71332","host_abi" to "arm64-v8a","dragon_device_type" to "phone",
-                "pv_player" to "71332","compliance_status" to "0","need_personal_recommend" to "1",
-                "player_so_load" to "1","is_android_pad_screen" to "0",
-                "ts" to (System.currentTimeMillis()/1000).toString(),
-                "_rticket" to System.currentTimeMillis().toString()
+/**
+ * video_tab 接口单发探测：请求构造与 ContentRepository.tabVideoModel 一致，仅 extra 参数可变。
+ * 档位行格式 codec/definition/wxh，电视可解档（max(w,h)≤1088）追加 * 标记。输出不含地址与凭据。
+ */
+private fun tabProbe(
+    http: OkHttpClient,
+    session: PlaybackDeviceSession,
+    episodeId: String,
+    extra: Map<String, String>,
+    ua: String = "com.phoenix.read/71532 (Linux; U; Android 9; SM-N9860; Build/PQ3A.190705.10241111;tt-ok/3.12.13.20)",
+): String {
+    val identity = session.profile(http)
+    val query = Signer.encode(identity.values + ("_rticket" to System.currentTimeMillis().toString()))
+    val tail = extra.entries.joinToString("&") { (key, value) -> "$key=$value" }
+    val request =
+        okhttp3.Request.Builder()
+            .url(
+                "https://${PlayRetryPlan.hosts.first()}/reading/bookapi/video_tab/multi_video_model/v1/" +
+                    "?$query&video_id=$episodeId&$tail",
             )
-            val plainUrl="$commentApi?"+Signer.encode(plain)
-            call("C unsigned",plainUrl,base+mapOf("User-Agent" to VendorConstants.VIDEO_UA,"x-ss-stub" to ""),body)
-        } finally {
-            repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown()
-        }
-        return
-    }
-    // The danmaku path as the app actually uses it: the real repository, the real signer, one
-    // window at a time. --danmu measured the endpoint by hand; this one runs the shipped code.
-    if(args.contains("--danmu2")) {
-        val danmaku=DanmakuRepository()
-        try {
-            val sample=repository.home(1,ContentType.SHORT).items.firstOrNull() ?: error("首页没有剧集")
-            val detail=repository.detail(sample.id)
-            val vid=detail.episodes.firstOrNull() ?: error("没有分集")
-            val seriesId=detail.series.id
-            say("样本：${detail.series.title} series=$seriesId vid=$vid")
-            val window=danmaku.window(seriesId,vid,0L,0L)
-            say("第一窗：${window.items.size} 条, has_more=${window.hasMore}, 下一窗从 ${window.nextStartMs}ms 开始")
-            for(item in window.items.take(8)) say("  ${item.offsetMs}ms digg=${item.digg} ${item.text}")
-            // The second window has to come from where the first one said it would.
-            val next=danmaku.window(seriesId,vid,window.nextStartMs,0L)
-            say("第二窗：${next.items.size} 条, 起点 ${next.items.firstOrNull()?.offsetMs}ms")
-            // And the track layout has to survive the real rows.
-            val timeline=DanmakuTimeline(window.items,trackCount=6,lifetimeMs=8_000L)
-            // The layout drops what does not fit on screen on purpose, so say so: a smaller number
-            // here is the density limit at work, not lost data.
-            say("排布：${timeline.placed.size} 条占了 ${timeline.placed.map { it.track }.toSet().size} 条轨道（同屏上限 ${DanmakuDensity.MEDIUM.maxOnScreen} 条，本窗 ${window.items.size} 条）")
-            say("在 3 秒处看得见的：${timeline.visibleAt(3_000L).size} 条")
-        } finally {
-            repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown()
-        }
-        return
-    }
-    // How dense is the danmaku really, and what does the density limit do to it?
-    //
-    // Real windows from the platform, through the same timeline the app draws with: the peak
-    // on-screen count with no limit, and with each level. This is the number behind
-    // "sometimes there is too much danmaku on the screen" - no guessing from pictures.
-    if(args.contains("--danmu-density")) {
-        val danmaku=DanmakuRepository()
-        try {
-            val samples=repository.home(1,ContentType.SHORT).items.take(8)
-            say("首页样本 ${samples.size} 部")
-            for(sample in samples) {
-                val detail=repository.detail(sample.id)
-                val vid=detail.episodes.firstOrNull() ?: continue
-                val window=danmaku.window(detail.series.id,vid,0L,0L)
-                val items=window.items
-                if(items.isEmpty()) { say("${detail.series.title}：这一窗没有弹幕"); continue }
-                val end=(items.maxOfOrNull { it.enterAtMs } ?: 0L)+8_000L
-                fun peak(cap: Int):Pair<Int,Int> {
-                    val timeline=DanmakuTimeline(items,trackCount=7,lifetimeMs=8_000L,maxOnScreen=cap)
-                    var best=0; var t=0L
-                    while(t<=end) {
-                        val n=timeline.visibleAt(t).size
-                        if(n>best) best=n
-                        t+=100L
+            .header("User-Agent", ua)
+            .header("Accept", "application/json; charset=utf-8")
+            .apply { if (identity.cookie.isNotBlank()) header("Cookie", identity.cookie) }
+            .get()
+            .build()
+    return try {
+        RequestScope.execute(http.newCall(request)) { response ->
+            val body = response.body?.string().orEmpty()
+            if (body.isBlank()) return@execute "http=${response.code}; body=EMPTY"
+            val json = runCatching { org.json.JSONObject(body) }.getOrNull()
+                ?: return@execute "http=${response.code}; body=NOT_JSON(${body.length})"
+            val code = json.optInt("code", json.optInt("Code", -1))
+            if (code != 0)
+                return@execute "http=${response.code}; code=$code; message=${json.optString("message").take(50)}"
+            val data = json.optJSONObject("data")
+            val rows = data?.optJSONObject("video_model_data") ?: data
+            val row =
+                rows?.optJSONObject(episodeId)
+                    ?: rows?.keys()?.asSequence()?.mapNotNull { rows.optJSONObject(it) }?.firstOrNull()
+                    ?: return@execute "http=${response.code}; code=$code; row=MISSING"
+            val model =
+                row.opt("video_model")?.let { value ->
+                    runCatching {
+                        (value as? org.json.JSONObject) ?: org.json.JSONObject(value.toString())
                     }
-                    return best to timeline.placed.size
+                        .getOrNull()
                 }
-                val free=peak(Int.MAX_VALUE)
-                val parts=DanmakuDensity.entries.map { d ->
-                    val (on,kept)=peak(d.maxOnScreen)
-                    "${d.label}:$on(留$kept)"
+                    ?: return@execute "http=${response.code}; code=$code; model=MISSING"
+            val tiers =
+                model.optJSONArray("video_list")?.objects().orEmpty().mapNotNull { entry ->
+                    val meta = entry.optJSONObject("video_meta") ?: return@mapNotNull null
+                    val codec = meta.optString("codec_type")
+                    val w = meta.optInt("vwidth")
+                    val h = meta.optInt("vheight")
+                    "${codec}/${meta.optString("definition")}/${w}x${h}${if (maxOf(w, h) in 1..1088) "*" else ""}"
                 }
-                say("${detail.series.title}：本窗 ${items.size} 条｜不限同屏 ${free.first}｜"+parts.joinToString("｜"))
-            }
-        } finally {
-            repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown()
+            "http=${response.code}; code=$code; renditions=${tiers.joinToString(",")}"
         }
-        return
+    } catch (problem: Exception) {
+        "error=${problem.javaClass.simpleName}: ${problem.message?.take(80)}"
     }
-    // Are the danmaku really repeated, or does it look that way?
-    //
-    // Three shapes of "the same thing" have to be told apart, and they mean different things:
-    // - the same row twice in one answer (the platform really sent it twice)
-    // - the same text at different moments (different people wrote the same thing - that is real)
-    // - the same row in two windows (our own paging asked for it twice)
-    if(args.contains("--danmu3")) {
-        val danmaku=DanmakuRepository()
-        try {
-            val sample=repository.home(1,ContentType.SHORT).items.firstOrNull() ?: error("首页没有剧集")
-            val detail=repository.detail(sample.id)
-            val vid=detail.episodes.firstOrNull() ?: error("没有分集")
-            val seriesId=detail.series.id
-            say("样本：${detail.series.title} vid=$vid")
+}
 
-            val windows=mutableListOf<com.hongguotv.core.DanmakuWindow>()
-            var start=0L
-            repeat(4) {
-                val window=danmaku.window(seriesId,vid,start,0L)
-                windows+=window
-                say("窗口 ${it+1}：起点 ${start}ms，${window.items.size} 条，下一窗 ${window.nextStartMs}ms")
-                if(window.items.isEmpty()) return@repeat
-                start=window.nextStartMs
-            }
+/** 与 ContentRepository.tabVideoModel 相同的 base 参数；供 --tab-matrix / --tab-fallback 复用。 */
+private fun tabBaseParams() =
+    linkedMapOf(
+        "video_id_type" to "0",
+        "device_level" to "1",
+        "need_all_video_definition" to "1",
+        "need_mp4_align" to "0",
+        "use_os_player" to "0",
+        "video_platform" to "1024",
+        "source" to "0",
+        "from_video_id" to "",
+    )
 
-            val raw=windows.flatMap { it.items }
-            say("四窗一共 ${raw.size} 条（没去重）")
-            val exactDuplicates=raw.groupBy { it.offsetMs to it.text }.filter { it.value.size>1 }
-            say("完全一样的行（同一个时间点 + 同一句话）出现了 ${exactDuplicates.size} 组")
-            for(entry in exactDuplicates.entries.take(3)) {
-                say("  重复 ${entry.value.size} 次 @${entry.key.first}ms 「${entry.key.second.take(20)}」")
-            }
-            val byText=raw.groupBy { it.text }
-            val repeatedText=byText.filter { it.value.size>1 }
-            say("出现过一次以上的文本有 ${repeatedText.size} 种，涉及 ${repeatedText.values.sumOf { it.size }} 条")
-            for(entry in repeatedText.entries.sortedByDescending { it.value.size }.take(5)) {
-                val times=entry.value.map { it.offsetMs }.sorted()
-                say("  「${entry.key.take(18)}」×${entry.value.size}，出现在 ${times.take(6).joinToString(",")}ms")
-            }
-            val tagged=raw.count { it.text.count { ch->ch=='[' }>=2 }
-            say("正文里带两个以上方括号标记的：$tagged 条")
-            for(item in raw.filter { it.text.count { ch->ch=='[' }>=2 }.take(3)) {
-                say("  @${item.offsetMs}ms 「${item.text.take(40)}」")
-            }
-            // The rule the app merges with: one row per (moment, text).
-            val merged=raw.distinctBy { it.offsetMs to it.text }
-            say("按 App 的合并规则（同一时间点 + 同一句话算一条）之后：${merged.size} 条，去掉 ${raw.size-merged.size} 条")
-            val sameMoment=merged.groupBy { it.offsetMs }.filter { it.value.size>1 }
-            say("同一个时间点上仍有多条（不同的话）：${sameMoment.size} 组")
-            for(entry in sameMoment.entries.sortedByDescending { it.value.size }.take(3)) {
-                say("  @${entry.key}ms 有 ${entry.value.size} 条：${entry.value.map { it.text.take(10) }.distinct().joinToString(" / ")}")
-            }
-        } finally {
-            repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown()
-        }
-        return
+/** --signmatrix 单发请求：四种请求形态各按其线上实现复刻，返回仅含元数据的摘要行。 */
+private fun signedProbe(
+    http: OkHttpClient,
+    session: PlaybackDeviceSession,
+    form: String,
+    episodeId: String,
+): String {
+    val identity = session.profile(http)
+    val host = PlayRetryPlan.hosts.first()
+    // 官方 playbackRequest 的版本字段覆盖；fork 备用形态按其原始实现不带覆盖。
+    val overrides =
+        mapOf(
+            "version_code" to "73932", "manifest_version_code" to "73932",
+            "update_version_code" to "73932", "pv_player" to "73932",
+            "version_name" to "7.3.9.32",
+        )
+    val getExtra = tabBaseParams() + ("video_id" to episodeId)
+    val payload =
+        """{"biz_param":{"detail_page_version":0,"device_level":1,"disable_digg_stat":false,"need_all_video_definition":true,"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":1024},"mixed_video_id_map":{"1004":${org.json.JSONArray(listOf(episodeId))}}}"""
+            .toByteArray()
+    fun fromSigned(signed: Signer.Request): okhttp3.Request.Builder {
+        val builder = okhttp3.Request.Builder().url(signed.url)
+        for ((key, value) in signed.headers) builder.header(key, value)
+        return builder
     }
-    val type=if(args.contains("--comic")) ContentType.COMIC else ContentType.SHORT
-    val keyword=if(type==ContentType.COMIC) "修仙" else "总裁"
-    // The client is shut down here as it is in every other branch. OkHttp's dispatcher runs
-    // non-daemon threads, so a probe that throws before this point leaves the JVM running with
-    // nothing to do: the report is half written and the process never ends.
-    try {
-        val search=repository.search(keyword,type=type); say("search=${search.items.size}; hasMore=${search.hasMore}")
-        val home=repository.home(type=type); say("type=${type.label}; home=${home.items.size}; hasMore=${home.hasMore}")
-        val next=repository.home(2,type)
-        say("homePage2=${next.items.size}; overlap=${home.items.map { it.id }.intersect(next.items.map { it.id }.toSet()).size}")
-        val detail=repository.detail(args.firstOrNull { it.matches(Regex("[0-9]{1,30}")) } ?: home.items.first().id)
-        say("detail=${detail.series.title}; episodes=${detail.episodes.size}")
-        val stream=repository.stream(detail.series.id,detail.episodes.first())
-        RemoteVideo(repository.http,stream).use { remote ->
-            remote.prepare(); val first=remote.read(0,1024*1024)
-            val tail=remote.read((remote.total-65536).coerceAtLeast(0),65536)
-            say("quality=${stream.quality}; total=${remote.total}; first=${first.size}; tail=${tail.size}; header=${String(first,4,4)}")
-            if(args.contains("--save")) java.io.File("/tmp/hongguo-kotlin-first.mp4").writeBytes(first)
+    val request =
+        when (form) {
+            "get_unsigned" ->
+                okhttp3.Request.Builder()
+                    .url(
+                        "https://$host/reading/bookapi/video_tab/multi_video_model/v1/?" +
+                            Signer.encode(identity.values + ("_rticket" to System.currentTimeMillis().toString())) +
+                            "&" + getExtra.entries.joinToString("&") { (key, value) -> "${Signer.encode(key)}=${Signer.encode(value)}" },
+                    )
+                    .header("User-Agent", VendorConstants.PLAYER_UA)
+                    .header("Accept", "application/json; charset=utf-8")
+                    .apply { if (identity.cookie.isNotBlank()) header("Cookie", identity.cookie) }
+                    .get()
+                    .build()
+            "get_signed" -> {
+                val profile = identity.values + overrides
+                val signed =
+                    Signer(device = profile).signPlayback(
+                        "https://$host/reading/bookapi/video_tab/multi_video_model/v1/",
+                        profile + getExtra, null,
+                    )
+                fromSigned(signed)
+                    .apply { if (identity.cookie.isNotBlank()) header("Cookie", identity.cookie) }
+                    .get()
+                    .build()
+            }
+            "post_signed" -> {
+                val profile = identity.values + overrides
+                val signed =
+                    Signer(device = profile).signPlayback(
+                        "https://$host/novel/player/multi_video_model/v1/", profile, payload,
+                    )
+                fromSigned(signed)
+                    .apply { if (identity.cookie.isNotBlank()) header("Cookie", identity.cookie) }
+                    .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            }
+            "post_playback" -> {
+                val signed =
+                    Signer().sign(
+                        "https://$host/novel/player/multi_video_model/v1/",
+                        identity.values, payload, identity = identity.values, playback = true,
+                    )
+                fromSigned(signed)
+                    .post(payload.toRequestBody("application/json; charset=UTF-8".toMediaType()))
+                    .build()
+            }
+            "post_nocookie" -> {
+                // 二分：官方形态去掉 Cookie，验证 Cookie 是否为现行必需项。
+                val profile = identity.values + overrides
+                val signed =
+                    Signer(device = profile).signPlayback(
+                        "https://$host/novel/player/multi_video_model/v1/", profile, payload,
+                    )
+                fromSigned(signed)
+                    .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            }
+            "post_nostub" -> {
+                // 二分：官方形态去掉 x-ss-stub，验证签名体摘要是否为现行必需项。
+                val profile = identity.values + overrides
+                val signed =
+                    Signer(device = profile).signPlayback(
+                        "https://$host/novel/player/multi_video_model/v1/", profile, payload,
+                    )
+                fromSigned(signed)
+                    .apply { if (identity.cookie.isNotBlank()) header("Cookie", identity.cookie) }
+                    .removeHeader("x-ss-stub")
+                    .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            }
+            "post_playback_v" -> {
+                // 二分：fork 形态补上 version_code 73932 覆盖，验证版本字段是否为被拒原因。
+                val profile = identity.values + overrides
+                val signed =
+                    Signer().sign(
+                        "https://$host/novel/player/multi_video_model/v1/",
+                        profile, payload, identity = profile, playback = true,
+                    )
+                fromSigned(signed)
+                    .post(payload.toRequestBody("application/json; charset=UTF-8".toMediaType()))
+                    .build()
+            }
+            else -> error("unknown form $form")
         }
-    } finally {
-        repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown()
+    return try {
+        RequestScope.execute(http.newCall(request)) { response ->
+            val body = response.body?.string().orEmpty()
+            if (body.isBlank()) return@execute "http=${response.code}; body=EMPTY"
+            val json = runCatching { org.json.JSONObject(body) }.getOrNull()
+                ?: return@execute "http=${response.code}; body=NOT_JSON(${body.length})"
+            val code = json.optInt("code", json.optInt("Code", -1))
+            if (code != 0)
+                return@execute "http=${response.code}; code=$code; message=${json.optString("message").take(50)}"
+            val data = json.optJSONObject("data")
+            val rows = data?.optJSONObject("video_model_data") ?: data
+            val row =
+                rows?.optJSONObject(episodeId)
+                    ?: rows?.keys()?.asSequence()?.mapNotNull { rows.optJSONObject(it) }?.firstOrNull()
+                    ?: return@execute "http=${response.code}; code=$code; row=MISSING"
+            val model =
+                row.opt("video_model")?.let { value ->
+                    runCatching {
+                        (value as? org.json.JSONObject) ?: org.json.JSONObject(value.toString())
+                    }.getOrNull()
+                }
+            val renditions =
+                model?.optJSONArray("video_list")?.objects().orEmpty().mapNotNull { entry ->
+                    val meta = entry.optJSONObject("video_meta") ?: return@mapNotNull null
+                    "${meta.optString("codec_type")}/${meta.optString("definition")}/${meta.optInt("vwidth")}x${meta.optInt("vheight")}"
+                }
+            "http=${response.code}; renditions=${renditions.joinToString(",")}; bytes=${body.length}"
+        }
+    } catch (problem: Exception) {
+        "error=${problem.javaClass.simpleName}: ${problem.message?.take(80)}"
+    }
+}
+
+/** 取 video_tab 原始 video_model 对象（对象或字符串两种形态都兼容），失败返回 null。 */
+private fun tabModelRaw(
+    http: OkHttpClient,
+    session: PlaybackDeviceSession,
+    episodeId: String,
+): org.json.JSONObject? {
+    val identity = session.profile(http)
+    val query = Signer.encode(identity.values + ("_rticket" to System.currentTimeMillis().toString()))
+    val request =
+        okhttp3.Request.Builder()
+            .url(
+                "https://${PlayRetryPlan.hosts.first()}/reading/bookapi/video_tab/multi_video_model/v1/" +
+                    "?$query&video_id=$episodeId&${tabBaseParams().entries.joinToString("&") { (k, v) -> "$k=$v" }}",
+            )
+            .header(
+                "User-Agent",
+                "com.phoenix.read/71532 (Linux; U; Android 9; SM-N9860; Build/PQ3A.190705.10241111;tt-ok/3.12.13.20)",
+            )
+            .header("Accept", "application/json; charset=utf-8")
+            .apply { if (identity.cookie.isNotBlank()) header("Cookie", identity.cookie) }
+            .get()
+            .build()
+    return runCatching {
+        RequestScope.execute(http.newCall(request)) { response ->
+            val root = runCatching { org.json.JSONObject(response.body?.string().orEmpty()) }.getOrNull()
+                ?: return@execute null
+            if (root.optInt("code", root.optInt("Code", -1)) != 0) return@execute null
+            val data = root.optJSONObject("data")
+            val rows = data?.optJSONObject("video_model_data") ?: data
+            val row =
+                rows?.optJSONObject(episodeId)
+                    ?: rows?.keys()?.asSequence()?.mapNotNull { rows.optJSONObject(it) }?.firstOrNull()
+                    ?: return@execute null
+            val raw = row.opt("video_model") ?: return@execute null
+            (raw as? org.json.JSONObject) ?: runCatching { org.json.JSONObject(raw.toString()) }.getOrNull()
+        }
+    }.getOrNull()
+}
+
+/** 提取模型内 fallback_api 完整地址（对象/数组/字符串三种形态都兼容），缺失返回 null。 */
+private fun org.json.JSONObject.fallbackUrl(): String? {
+    val raw = opt("fallback_api") ?: return null
+    val url =
+        when (raw) {
+            is org.json.JSONObject -> raw.optString("fallback_api")
+            is org.json.JSONArray -> raw.optString(0)
+            else ->
+                runCatching { org.json.JSONObject(raw.toString()).optString("fallback_api") }
+                    .getOrDefault(raw.toString())
+        }
+    return url.takeIf { it.startsWith("https://") }
+}
+
+/** 遗留 fallback 端点单发探测：解析 video_info.data.video_list 的档位元数据，电视可解档加 *。 */
+private fun legacyProbe(http: OkHttpClient, url: String): String {
+    val request =
+        okhttp3.Request.Builder()
+            .url(url)
+            .header(
+                "User-Agent",
+                "com.phoenix.read/71532 (Linux; U; Android 9; SM-N9860; Build/PQ3A.190705.10241111;tt-ok/3.12.13.20)",
+            )
+            .header("Accept", "application/json; charset=utf-8")
+            .get()
+            .build()
+    return try {
+        RequestScope.execute(http.newCall(request)) { response ->
+            val body = response.body?.string().orEmpty()
+            if (body.isBlank()) return@execute "http=${response.code}; body=EMPTY"
+            val json = runCatching { org.json.JSONObject(body) }.getOrNull()
+                ?: return@execute "http=${response.code}; body=NOT_JSON(${body.length})"
+            val code = json.optInt("code", json.optInt("Code", 0))
+            val info = json.optJSONObject("video_info")?.optJSONObject("data")
+            val videoList = info?.optJSONObject("video_list")
+                ?: return@execute "http=${response.code}; code=$code; video_list=MISSING"
+            val tiers =
+                videoList.keys().asSequence().mapNotNull { key ->
+                    val row = videoList.optJSONObject(key) ?: return@mapNotNull null
+                    val codec = row.optString("codec_type")
+                    val w = row.optInt("vwidth", row.optInt("width", 0))
+                    val h = row.optInt("vheight", row.optInt("height", 0))
+                    "${codec}/${row.optString("quality_desc").ifEmpty { row.optString("definition") }}/${w}x${h}${if (maxOf(w, h) in 1..1088) "*" else ""}"
+                }
+            "http=${response.code}; code=$code; renditions=${tiers.joinToString(",")}"
+        }
+    } catch (problem: Exception) {
+        "error=${problem.javaClass.simpleName}: ${problem.message?.take(80)}"
+    }
+}
+
+/** 旧批量家族子路径单发探测：POST /novel/player/<sub>，body 与线上批量请求一致。 */
+private fun novelBatchProbe(
+    http: OkHttpClient,
+    session: PlaybackDeviceSession,
+    host: String,
+    deviceLevel: Int,
+    episodes: List<String>,
+): String {
+    val identity = session.profile(http)
+    val query = Signer.encode(identity.values + ("_rticket" to System.currentTimeMillis().toString()))
+    val payload =
+        """{"biz_param":{"detail_page_version":0,"device_level":$deviceLevel,"disable_digg_stat":false,"need_all_video_definition":true,"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":1024},"mixed_video_id_map":{"1004":${org.json.JSONArray(episodes)}}}"""
+            .toByteArray()
+    val request =
+        okhttp3.Request.Builder()
+            .url("https://$host/novel/player/video_model/v1/?$query")
+            .header(
+                "User-Agent",
+                "com.phoenix.read/73932 (Linux; U; Android 9; SM-N9860; Build/PQ3A.190705.10241111;tt-ok/3.12.13.20)",
+            )
+            .header("Accept", "application/json; charset=utf-8,application/x-protobuf")
+            .apply { if (identity.cookie.isNotBlank()) header("Cookie", identity.cookie) }
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+    return try {
+        RequestScope.execute(http.newCall(request)) { response ->
+            val body = response.body?.string().orEmpty()
+            if (body.isBlank()) return@execute "http=${response.code}; body=EMPTY"
+            val json = runCatching { org.json.JSONObject(body) }.getOrNull()
+                ?: return@execute "http=${response.code}; body=NOT_JSON(${body.length})"
+            val code = json.optInt("code", json.optInt("Code", -1))
+            if (code != 0)
+                return@execute "http=${response.code}; code=$code; message=${json.optString("message").take(50)}"
+            val data = json.optJSONObject("data")
+            val row = data?.optJSONObject(episodes.first())
+            val model =
+                row?.opt("video_model")?.let { value ->
+                    runCatching {
+                        (value as? org.json.JSONObject) ?: org.json.JSONObject(value.toString())
+                    }
+                        .getOrNull()
+                }
+                    ?: return@execute "http=${response.code}; code=$code; model=MISSING"
+            val tiers =
+                model.optJSONArray("video_list")?.objects().orEmpty().mapNotNull { entry ->
+                    val meta = entry.optJSONObject("video_meta") ?: return@mapNotNull null
+                    val codec = meta.optString("codec_type")
+                    val w = meta.optInt("vwidth")
+                    val h = meta.optInt("vheight")
+                    "${codec}/${meta.optString("definition")}/${w}x${h}${if (maxOf(w, h) in 1..1088) "*" else ""}"
+                }
+            "http=${response.code}; code=$code; renditions=${tiers.joinToString(",")}"
+        }
+    } catch (problem: Exception) {
+        "error=${problem.javaClass.simpleName}: ${problem.message?.take(80)}"
+    }
+}
+
+/** 旧批量路径换 bookapi 前缀的一次性验证（原 /novel/player 前缀八个域名已实测全空）。 */
+private fun tabOldPathProbe(
+    http: OkHttpClient,
+    session: PlaybackDeviceSession,
+    episodeId: String,
+): String {
+    val identity = session.profile(http)
+    val query = Signer.encode(identity.values + ("_rticket" to System.currentTimeMillis().toString()))
+    val payload =
+        """{"biz_param":{"detail_page_version":0,"device_level":1,"disable_digg_stat":false,"need_all_video_definition":true,"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":1024},"mixed_video_id_map":{"1004":${org.json.JSONArray(listOf(episodeId))}}}"""
+            .toByteArray()
+    val request =
+        okhttp3.Request.Builder()
+            .url(
+                "https://${PlayRetryPlan.hosts.first()}/reading/bookapi/novel/player/multi_video_model/v1/?$query",
+            )
+            .header(
+                "User-Agent",
+                "com.phoenix.read/71532 (Linux; U; Android 9; SM-N9860; Build/PQ3A.190705.10241111;tt-ok/3.12.13.20)",
+            )
+            .header("Accept", "application/json; charset=utf-8,application/x-protobuf")
+            .apply { if (identity.cookie.isNotBlank()) header("Cookie", identity.cookie) }
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+    return try {
+        RequestScope.execute(http.newCall(request)) { response ->
+            val body = response.body?.string().orEmpty()
+            if (body.isBlank()) return@execute "http=${response.code}; body=EMPTY"
+            val json = runCatching { org.json.JSONObject(body) }.getOrNull()
+            val code = json?.optInt("code", json.optInt("Code", -1)) ?: -1
+            "http=${response.code}; body=${body.length}B; code=$code"
+        }
+    } catch (problem: Exception) {
+        "error=${problem.javaClass.simpleName}: ${problem.message?.take(80)}"
     }
 }
