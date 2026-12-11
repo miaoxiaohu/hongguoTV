@@ -24,17 +24,34 @@ data class Detail(val series: Series, val episodes: List<String>)
 /** One season of a multi-season series, plus the season number parsed out of its title. */
 data class SeasonEntry(val series: Series, val season: Int)
 
-private val SEASON_MARK_WITH_DI = Regex("[（(【\\[]?\\s*第\\s*([0-9一二三四五六七八九十百零两]+)\\s*季\\s*[）)】\\]]?")
-private val SEASON_MARK_BRACKETED = Regex("[（(【\\[]\\s*([0-9一二三四五六七八九十百零两]+)\\s*季\\s*[）)】\\]]")
+private val SEASON_MARK_WITH_DI = Regex("[（(【\\[]?\\s*第\\s*([0-9一二三四五六七八九十百零两]+)\\s*[季部]\\s*[）)】\\]]?")
+private val SEASON_MARK_BRACKETED = Regex("[（(【\\[]\\s*([0-9一二三四五六七八九十百零两]+)\\s*[季部]\\s*[）)】\\]]")
 private val SEASON_MARK_SHORT = Regex("(?<![0-9一二三四五六七八九十百零两])([0-9]+|[一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九]百(?:零[一二三四五六七八九]|[一二三四五六七八九]?十[一二三四五六七八九]?)?)\\s*季(?=\\s*(?:$|[（(【\\[][^）)】\\]]+[）)】\\]]\\s*$))")
+private val SEASON_MARK_BRACKETED_NUM = Regex("[（(【\\[]\\s*([1-9][0-9]?)\\s*[）)】\\]](?=\\s*(?:$|[（(【\\[][^）)】\\]]+[）)】\\]]\\s*$))")
+private val SEASON_MARK_TRAILING_NUM = Regex("(?<=[\\p{IsHan}）)】\\]])\\s*([1-9][0-9]?)(?=\\s*(?:$|[（(【\\[][^）)】\\]]+[）)】\\]]\\s*$))")
+private val NON_SEASON_NUM_PREFIX = Regex("(?:重回|回到|重返|梦回|重生|穿越|零下|倒计时|年代|年|岁|号|楼|层|章|集|话|卷|回|分|秒|天|日|月|米|万|亿|折|倍|元|块|斤|度|点|名|强|强榜|第)\\s*$")
+private const val BARE_SEASON_MAX = 50
 private val TRAILING_ALIAS_BRACKET = Regex("^\\s*[（(【\\[][^）)】\\]]+[）)】\\]]\\s*$")
 private val CN_DIGITS = mapOf('零' to 0,'一' to 1,'二' to 2,'两' to 2,'三' to 3,'四' to 4,'五' to 5,'六' to 6,'七' to 7,'八' to 8,'九' to 9)
 private val EMPTY_BRACKETS = Regex("[（(【\\[]\\s*[）)】\\]]")
 
-private fun findSeasonMark(title: String): MatchResult? =
-    SEASON_MARK_WITH_DI.find(title) ?: SEASON_MARK_BRACKETED.find(title) ?: SEASON_MARK_SHORT.find(title)
+private fun findBareNumberSeasonMark(title: String): MatchResult? {
+    val match = SEASON_MARK_BRACKETED_NUM.find(title) ?: SEASON_MARK_TRAILING_NUM.find(title) ?: return null
+    val n = match.groupValues[1].toIntOrNull() ?: return null
+    if (n !in 1..BARE_SEASON_MAX) return null
+    val before = title.substring(0, match.range.first).trim()
+    if (normalizeForSearch(before).length < 2) return null
+    if (NON_SEASON_NUM_PREFIX.containsMatchIn(before)) return null
+    return match
+}
 
-/** "第七季" -> 7, "（第二季）" -> 2, "十一季" -> 11; null when the title carries no season marker. */
+private fun findSeasonMark(title: String): MatchResult? =
+    SEASON_MARK_WITH_DI.find(title)
+        ?: SEASON_MARK_BRACKETED.find(title)
+        ?: SEASON_MARK_SHORT.find(title)
+        ?: findBareNumberSeasonMark(title)
+
+/** "第七季" -> 7, "（第二季）" -> 2, "十一季" -> 11, "苍途问道2" -> 2; null when the title carries no season marker. */
 internal fun seasonNumber(title: String): Int? {
     val raw = findSeasonMark(title)?.groupValues?.get(1) ?: return null
     raw.toIntOrNull()?.let { return it.takeIf { n -> n > 0 } }

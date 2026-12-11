@@ -2431,4 +2431,61 @@ class ContentRepositoryTest {
         assertEquals(listOf("1"), shortDrama.items.map { it.id })
         assertEquals(1, shortDrama.totalHits)
     }
+
+    @Test fun seasonNumberAndBaseTitleHandleTrailingNumbersBracketsAndBu() {
+        assertEquals(2, seasonNumber("天道余途：苍途问道2"))
+        assertEquals(5, seasonNumber("天道余途：苍途问道 5"))
+        assertEquals(2, seasonNumber("某剧（2）"))
+        assertEquals(3, seasonNumber("某剧(3)"))
+        assertEquals(4, seasonNumber("某剧【4】"))
+        assertEquals(2, seasonNumber("某剧2（番外篇）"))
+        assertEquals(2, seasonNumber("某剧第二部"))
+        assertEquals(3, seasonNumber("某剧（三部）"))
+        assertEquals("天道余途：苍途问道", seriesBaseTitle("天道余途：苍途问道2"))
+        assertEquals("天道余途：苍途问道", seriesBaseTitle("天道余途：苍途问道 5"))
+        assertEquals("某剧", seriesBaseTitle("某剧（2）"))
+        assertEquals("某剧", seriesBaseTitle("某剧2（番外篇）"))
+        assertEquals("某剧", seriesBaseTitle("某剧第二部"))
+
+        // 防误判：年份、年代、语义前缀数字、英文后缀、前导零与小数不应被当成季号
+        assertNull(seasonNumber("重回1980"))
+        assertNull(seasonNumber("重回18"))
+        assertNull(seasonNumber("重返20"))
+        assertNull(seasonNumber("重回80"))
+        assertNull(seasonNumber("零下50"))
+        assertNull(seasonNumber("我爱520"))
+        assertNull(seasonNumber("VIP2"))
+        assertNull(seasonNumber("Top 10"))
+        assertNull(seasonNumber("特工007"))
+        assertNull(seasonNumber("星际3D"))
+        assertNull(seasonNumber("某剧3.5"))
+        assertEquals("重回18", seriesBaseTitle("重回18"))
+        assertEquals("重回1980", seriesBaseTitle("重回1980"))
+        assertEquals("VIP2", seriesBaseTitle("VIP2"))
+    }
+
+    @Test fun seasonsAndSearchOrderTrailingNumberedSeries() {
+        val repo = repository(
+            appSearch = {
+                appSearchPageJson(
+                    false, 6, "sid_bare_num", "6",
+                    appSearchRow("1", "天道余途：苍途问道"),
+                    appSearchRow("5", "天道余途：苍途问道5"),
+                    appSearchRow("2", "天道余途：苍途问道2"),
+                    appSearchRow("3", "天道余途：苍途问道3"),
+                    appSearchRow("4", "天道余途：苍途问道4"),
+                    appSearchRow("9", "天道余途之凡人修仙"),
+                )
+            }
+        ) { request ->
+            if (request.url.encodedPath == "/api/search/suggestion/") suggestionPage()
+            else error("unexpected ${request.url}")
+        }
+        val search = repo.search("天道余途", 1)
+        assertEquals(listOf("1", "2", "3", "4", "5", "9"), search.items.map { it.id })
+
+        val seasons = repo.seasons(Series("1", "天道余途：苍途问道"))
+        assertEquals(listOf(1, 2, 3, 4, 5), seasons.map { it.season })
+        assertEquals(listOf("1", "2", "3", "4", "5"), seasons.map { it.series.id })
+    }
 }
