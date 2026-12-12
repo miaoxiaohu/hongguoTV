@@ -13,6 +13,12 @@
 
 现行播放取址走站方 v5 协议，自 1.0.0 起将易变的协议数据（medusa 明文字段表、magic/sbox、门地址与设备档案）外置到仓库根的 [playback-profile.json](../playback-profile.json)，端上启动时自动拉取覆盖内置默认。早期实测脉络见 [站方取址接口实测](../docs/research/2026-10-28-hongguo-playback-endpoint.md)。
 
+## 1.1.2 修复
+
+- **修复电视端启动闪退**：`SEASON_MARK_TRAILING_NUM` 将仅桌面 JVM 支持的 `\p{IsHan}` 替换为全版本 Android ICU 兼容的显式汉字区间 `\u4E00-\u9FFF\u3400-\u4DBF`，解决安装后启动抛出 `PatternSyntaxException: U_ILLEGAL_ARGUMENT_ERROR` 闪退的问题。
+
+逐条说明见 [1.1.2 发布说明](RELEASE_1.1.2.md)。正式包沿用同一套发布签名，可直接覆盖安装并保留收藏和观看记录。
+
 ## 1.1.1 修复
 
 - **恢复经典界面并移植播放解码修复**：恢复 1.0.8 经典电视界面与交互布局，同时移植上游 0.16.36 的虚标高清片源编码短边封顶（`#206`）与单集解码失败自动临时降清重建解码器续播（`#213`），不改动全局默认清晰度。

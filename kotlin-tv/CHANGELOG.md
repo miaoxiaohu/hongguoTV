@@ -4,6 +4,14 @@
 
 电视「检查更新」弹窗里那句短说明，取自每份 `RELEASE_<版本>.md` 中 `<!-- notes -->` 与 `<!-- /notes -->` 之间的块，改文件别动标记。
 
+## 1.1.2 · 修复 Android 真机正则 `\p{IsHan}` 导致启动闪退
+
+2026-12-12：修复 `1.0.8` / `1.1.1` 在 Android TV（红米电视等 Android ICU 正则引擎）上启动即闪退的问题。
+[完整说明](RELEASE_1.1.2.md)
+
+- **`ContentRepository.kt`（`SEASON_MARK_TRAILING_NUM`）**：将仅桌面 JVM 支持的 `\p{IsHan}` 替换为全平台兼容的显式汉字区间 `\u4E00-\u9FFF\u3400-\u4DBF`，彻底消除 Android ICU `PatternSyntaxException: U_ILLEGAL_ARGUMENT_ERROR`。
+- 单测与验证：`:core:test`、`:app:testDebugUnitTest`、`:app:lintRelease`、`:app:compileReleaseKotlin` 全绿。
+
 ## 1.1.1 · 恢复经典界面，移植分集解码自动降清续播与虚标高清片源修复
 
 2026-12-12：恢复 1.0.8 经典电视界面与交互架构，保留原有 App v5 搜索与多季解析能力，仅精选移植上游 0.16.36 的两项播放修复：虚标高清片源按编码短边封顶（#206）与单集解码失败自动临时降清并重建解码器续播（#213）。

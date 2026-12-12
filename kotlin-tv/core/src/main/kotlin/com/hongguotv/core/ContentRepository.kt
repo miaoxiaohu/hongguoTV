@@ -28,7 +28,8 @@ private val SEASON_MARK_WITH_DI = Regex("[（(【\\[]?\\s*第\\s*([0-9一二三�
 private val SEASON_MARK_BRACKETED = Regex("[（(【\\[]\\s*([0-9一二三四五六七八九十百零两]+)\\s*[季部]\\s*[）)】\\]]")
 private val SEASON_MARK_SHORT = Regex("(?<![0-9一二三四五六七八九十百零两])([0-9]+|[一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九]百(?:零[一二三四五六七八九]|[一二三四五六七八九]?十[一二三四五六七八九]?)?)\\s*季(?=\\s*(?:$|[（(【\\[][^）)】\\]]+[）)】\\]]\\s*$))")
 private val SEASON_MARK_BRACKETED_NUM = Regex("[（(【\\[]\\s*([1-9][0-9]?)\\s*[）)】\\]](?=\\s*(?:$|[（(【\\[][^）)】\\]]+[）)】\\]]\\s*$))")
-private val SEASON_MARK_TRAILING_NUM = Regex("(?<=[\\p{IsHan}）)】\\]])\\s*([1-9][0-9]?)(?=\\s*(?:$|[（(【\\[][^）)】\\]]+[）)】\\]]\\s*$))")
+// 使用显式 Unicode 汉字区间而非 \p{IsHan}：Android ICU 正则引擎不支持 Java 风格的 \p{IsHan}，会在启动初始化时抛 U_ILLEGAL_ARGUMENT_ERROR 闪退。
+private val SEASON_MARK_TRAILING_NUM = Regex("(?<=[\\u4E00-\\u9FFF\\u3400-\\u4DBF）)】\\]])\\s*([1-9][0-9]?)(?=\\s*(?:$|[（(【\\[][^）)】\\]]+[）)】\\]]\\s*$))")
 private val NON_SEASON_NUM_PREFIX = Regex("(?:重回|回到|重返|梦回|重生|穿越|零下|倒计时|年代|年|岁|号|楼|层|章|集|话|卷|回|分|秒|天|日|月|米|万|亿|折|倍|元|块|斤|度|点|名|强|强榜|第)\\s*$")
 private const val BARE_SEASON_MAX = 50
 private val TRAILING_ALIAS_BRACKET = Regex("^\\s*[（(【\\[][^）)】\\]]+[）)】\\]]\\s*$")
