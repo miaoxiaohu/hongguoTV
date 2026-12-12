@@ -1,53 +1,94 @@
-<p align="center">
-  <img src="assets/brand/logo-pixel.png" width="200" alt="红果 TV 像素小电视" />
-</p>
+# hongguoTV（红果TV+）
 
-# 红果 TV
+面向 Android TV 的非官方红果短剧 **Kotlin 原生独立客户端**（Android 原生 View + Media3）。安装单个 APK、联网即可使用，**无需部署 Node / Docker，也无需填写服务器地址**。
 
-非官方红果短剧电视客户端。Kotlin 原生 APK，安装后联网使用，仅提供 APK 安装包。
+**[下载最新正式版 APK (`kotlin-v1.0.8`)](https://github.com/miaoxiaohu/hongguoTV/releases/latest)** · [完整更新日志](kotlin-tv/CHANGELOG.md) · [原生版详细说明](kotlin-tv/README.md) · [自动更新与发版链路](kotlin-tv/AUTO_UPDATES.md)
 
-## 免责声明
+## 核心特性
 
-本项目是个人开发和维护的非官方客户端，用于学习研究与个人技术交流，与红果短剧及其运营主体不存在隶属、合作、代言或官方授权关系。项目名称及文中涉及的第三方名称、商标，仅用于说明适配对象，不代表官方认可。
+- **单包直连，零后端依赖**：纯 Kotlin 原生实现（源码位于 `kotlin-tv/`），不含 JNI 库，兼容 ARM32 / ARM64 / x86 / x86_64，最低 **Android 8.0（API 26）**。
+- **全品类与 1080P 播放**：覆盖真人剧、漫剧（含 AI 漫剧）分类与热播榜，支持全集 1080P 播放、断点续播、自动连播与下一集预加载。
+- **稳定搜索与多季顺排**：优先直连 App v5 签名剧集搜索接口并结合本机全库索引，支持游标翻页与纠偏搜索；多季剧自动按第 1 季到最新季升序排列，详情页支持「同系列剧」一键切换各季。
+- **遥控器 + 触控双支持**：完整的电视遥控器焦点导航，播放页同时支持单击 HUD、双击播/停、左右拖进度与上下调音量。
+- **弹幕与实用工具**：支持弹幕开关与高密度自动排版、本机收藏/历史记录、手机扫码局域网搜剧及本机数据备份导入导出。
+- **在线更新与协议热更新**：应用内支持「检查更新」直接拉取 GitHub Release 升级；取址协议易变数据外置至 [`playback-profile.json`](playback-profile.json)，启动自动拉取更新。
 
-- **第三方接口与内容**：本项目通过红果相关第三方接口获取内容，接口及相关服务由对应平台控制。视频、图片、文字等内容的著作权及其他权利归各自权利人所有；本项目的开源许可证仅适用于相应代码，不授予任何第三方内容或服务的使用权。
-- **使用边界**：使用者应遵守适用法律法规、平台服务条款及权利人的授权要求。请勿利用本项目绕过付费、访问权限或其他保护措施，也不得用于未经授权的内容下载、复制、传播、商业经营或其他侵权行为。“学习研究”不代表可以免除相关义务与责任。
-- **服务与账号风险**：第三方接口可能随时变更、限制或停止服务，本项目不保证内容的准确性、完整性、可用性及持续维护。使用非官方客户端可能出现播放失败、数据同步异常或账号访问受限，请自行评估后使用。
-- **责任范围**：本项目按现状提供，不作额外保证。在适用法律允许的范围内，开发者不对因使用或无法使用本项目造成的损失承担责任；本声明不排除或限制依法不能免除的责任。
-- **权利反馈**：如权利人认为本项目涉及侵权或不当使用，请通过 [Issue](https://github.com/N3urda/hongguoTV/issues) 提供相关说明和权属依据，维护者将在核实后及时处理，包括移除相关内容或停用相关功能。请勿在公开反馈中提交账号凭据或其他敏感信息。
+## 安装与升级
 
-## 功能
+1. 前往 **[最新发布页](https://github.com/miaoxiaohu/hongguoTV/releases/latest)** 下载 `hongguotv-kotlin-*-android8.apk`（每个正式版本均由 GitHub Actions 自动签名构建，附带 APK、源码 ZIP、`update.json` 与 `SHA256SUMS`）。
+2. 通过 U 盘、局域网传输或 ADB 安装到电视：
+   ```sh
+   adb install -r hongguotv-kotlin-1.0.8-android8.apk
+   ```
 
-- 推荐首集试播，分类筛选、遥控搜索、联想词及排行榜。
-- 红果扫码登录，账户收藏、云端历史续播、已上线／待上线预约、相关季预约；本机记录与账号记录分开保存。
-- 选集、倍速、清晰度、画面模式与旋转、常驻播放进度、定时停止及可选跨季连播。
-- 评论、时间轴弹幕、播放恢复与解码兼容策略。
-- 应用内更新：校验版本、摘要和原发布签名后交给系统确认安装。
+**安装注意：**
+- **包名共存**：包名为 `com.hongguotv.nativeapp`（应用名「红果TV+」），与旧版 React Native 端（`com.hongguotv`）不同，可在同一台电视上共存。
+- **覆盖升级**：本仓库所有正式版本均使用同一套发布签名（SHA-256 `4f4cf502…`），版本间可直接覆盖安装并保留本机收藏、观看记录与设置。若电视上安装过官方红果或其他渠道修改版，需先卸载再安装。
 
-## 下载与兼容
+## 近期版本
 
-[发布版本](https://github.com/N3urda/hongguoTV/releases) · [构建说明](kotlin-tv/README.md) · [更新与发布](kotlin-tv/AUTO_UPDATES.md)
+| 版本 | 说明 |
+| :--- | :--- |
+| **kotlin-v1.0.8** | 季号与基础剧名解析支持末尾裸数字、括号数字与「第N部」（附防误判约束），修复如《天道余途：苍途问道》等剧「同系列剧」漏显与搜索乱序 |
+| kotlin-v1.0.7 | App v5 搜索结果按 `video_category_type` / `ai_usage_type` 精准区分真人剧与漫剧/AI 漫剧，修复漫剧搜索混入真人剧的问题 |
+| kotlin-v1.0.6 | 搜索结果新增多季剧「保序聚集 + 季号升序」排列（第 1 季到最新季连续展示，搜具体季号保持目标季置顶），补齐「同系列剧」同季号稳定次序 |
+| kotlin-v1.0.5 | 搜索链路加固：App v5 搜索补齐匿名身份软封冷却换号重试、细化短缓存键隔离、官网联想接口 503 自动退避重试 |
+| kotlin-v1.0.4 | 搜索与「同系列剧」切换为优先走 App v5 签名剧集接口（每页 20 部剧、游标翻页），修复官网风控导致结果退化为 10 条的问题 |
+| kotlin-v1.0.3 | 多季剧按需多页搜索与缓存翻页，补全省略「第」与后置括号别名季号解析，合并本机索引查「同系列剧」 |
+| kotlin-v1.0.2 | 适配官网详情页分集 ID 混淆，自动回落 App 目录接口拉取全集纯数字分集 ID，恢复全集 1080P 播放 |
+| kotlin-v1.0.1 | 全量稳定性与边界缺陷修复（协议档案校验、单次请求快照、资源泄漏、局域网备份兼容等 15 项） |
+| kotlin-v1.0.0 | 取址协议易变数据外置至 [`playback-profile.json`](playback-profile.json)，支持端上远端拉取热更新 |
 
-本次功能集成保留包名 `com.hongguotv.nativeapp`、原签名配置和主线 Android 5.0（API 21）兼容目标。具体测试结果见 [集成记录](kotlin-tv/MAIN_INTEGRATION.md)，最低 SDK 配置不代表所有实体电视已验收。开发签名预览包不能覆盖原签名包，请勿为更新先卸载。
+完整版本记录（含 `0.9.x` 历史里程碑）见 [kotlin-tv/CHANGELOG.md](kotlin-tv/CHANGELOG.md)。
 
-账户预约每类当前最多读取最近 20 部，云端历史读取最近 50 部；以手机账号数据核对为准。旧「稍后看」与备份底层数据保留，新界面暂不提供入口。Mac 客户端与伴机服务端未纳入本次交付。
+## 本地构建与验证
 
-## 反馈与贡献
-
-欢迎大家在使用过程中提出问题、分享建议，一起让项目变得更好。如果遇到使用问题，或有希望增加的功能，可以直接提交 [Issue](https://github.com/N3urda/hongguoTV/issues)；也欢迎通过 [Pull Request](https://github.com/N3urda/hongguoTV/pulls) 贡献修复和改进。
-
-我们会认真阅读并评估每一份反馈与贡献，结合项目定位、实际需求和维护成本，逐步安排修复、完善功能，或审阅并合并合适的代码改动。
-
-本项目主要利用业余时间维护，受日常工作安排影响，回复、修复和代码审阅可能不够及时，暂时无法承诺具体的处理时间。感谢大家的耐心、理解与支持，也感谢每一位愿意帮助项目持续完善的朋友。
-
-## 本地验证
+构建环境需要 **JDK 17**、**Android SDK Platform 36** / **Build Tools 36.0.0**：
 
 ```sh
+# JVM 单元测试 + Android 单元测试 + Lint + Debug APK
 ./kotlin-tv/gradlew -p kotlin-tv :core:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
-# 使用原签名配置构建，文件只生成在本地
-./scripts/build-kotlin.sh
+
+# 通过 ADB 安装到电视
+adb install -r kotlin-tv/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-公开仓库标准 GitHub Actions 构建继续保留；本地测试与构建也可独立执行。正式发布在用户合并 PR 后进行，不把测试包当成已发布版本。
+- **版本号与发版**：正式版版本号由 `kotlin-vX.Y.Z` 标签自动派生（`versionCode = major×1000000 + minor×1000 + patch`）；本地默认构建固定为 `0.0.0-dev`（`versionCode 1`），避免覆盖应用内更新检测。推送 `kotlin-v*` 标签后由 `.github/workflows/release.yml` 自动完成测试、签名构建与发布，详见 [自动更新与发布链路](kotlin-tv/AUTO_UPDATES.md)。
 
-本项目与红果官方无关联，平台接口变化可能导致功能失效。代码采用 GPL-3.0，来源与依赖说明见 [NOTICE](kotlin-tv/NOTICE.md)。`android/`、`ios/`、`src/`、`server/` 保留旧实现，原生 APK 不依赖这些目录。
+## 技术文档与研究资料
+
+- [原生版详细说明](kotlin-tv/README.md) · [完整更新日志](kotlin-tv/CHANGELOG.md) · [自动更新与发布链路](kotlin-tv/AUTO_UPDATES.md)
+- [协议外置档案 `playback-profile.json`](playback-profile.json)
+- [站方取址接口实测](docs/research/2026-10-28-hongguo-playback-endpoint.md) · [站方搜索接口实测](docs/research/2026-10-23-hongguo-search-api.md) · [早期接口研究](docs/research/2026-09-21-hongguo-open-source.md)
+- [架构说明](docs/ARCHITECTURE.md) · [项目状态](docs/PROJECT_STATUS.md)
+
+<details>
+<summary>历史归档：旧版 React Native 端与独立 Node / Docker 服务说明（已停止维护）</summary>
+
+> ⚠️ **Node 内容服务的播放取址已失效**：站方自 2026-11-02 起调整签名校验，旧版 Node 服务的 `/api/episodes/:id/play|stream` 播放取址已不可用。当前交付形态为上方介绍的 **Kotlin 原生独立版（`kotlin-tv/`）**，不再依赖 Node / Docker。
+
+早期版本采用 **React Native TV + TypeScript**（电视端）+ **独立 Node 服务**（内容接入与分段处理），最低 Android 8.0（API 26）：
+
+- 旧版交付与部署资料：[v0.1.1 交付说明](docs/RELEASE_0.1.1.md) · [首版交付说明](docs/FIRST_RELEASE.md) · [Docker 部署指南](docs/DOCKER.md) · [旧版服务 API 说明](docs/API.md)
+- 仅运行旧版 Node 服务：
+  ```sh
+  npm ci --prefix server
+  # 对外监听家庭网络时必须设置口令
+  BRIDGE_TOKEN=你的口令 node server/index.mjs --lan
+  ```
+- Docker Compose 部署：
+  ```sh
+  cp .env.example .env
+  docker compose --env-file .env -f server/compose.yaml up -d --build
+  ```
+- 本地 RN 开发验证：
+  ```sh
+  npm ci && npm run typecheck && npm test
+  ```
+
+</details>
+
+## 免责声明与许可证
+
+- 本项目与红果官方无任何关联。内容接口均为非官方实现，站方接口调整可能导致功能暂时异常；异常时会直接提示错误，不会替换为虚假内容。
+- 本项目代码基于 **[GPL-3.0](LICENSE)** 协议开源；历史 Node 服务引用的第三方源及 Android / tvOS 工程骨架保留各自原始许可，详见 [第三方说明](server/vendor/NOTICE.md)。
