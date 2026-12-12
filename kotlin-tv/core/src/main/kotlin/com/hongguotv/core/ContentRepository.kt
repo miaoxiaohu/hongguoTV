@@ -1893,9 +1893,25 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
             val url=item.str("main_url").ifEmpty { item.str("backup_url") }
             if(url.isEmpty()) return@mapNotNull null
             val definition=item.str("definition").ifEmpty { meta?.str("definition").orEmpty() }
-            val height=qualityNumber(definition.ifEmpty {
+            val labelHeight=qualityNumber(definition.ifEmpty {
                 item.str("quality_desc").ifEmpty { item.str("height").ifEmpty {
                     item.str("vheight").ifEmpty { meta?.str("vheight").orEmpty() }.ifEmpty { key } } } })
+            // 虚标高清片源（#206）：部分资源 definition 标称 1080p，但实际编码短边只有 540/720。
+            // 当接口返回了明确编码宽高时，以编码短边封顶，避免虚标高清压过真高清或误导降清判断。
+            val codedWidth=item.optInt("vwidth").takeIf { it>0 }
+                ?: meta?.optInt("vwidth")?.takeIf { it>0 }
+                ?: item.optInt("width").takeIf { it>0 }
+                ?: meta?.optInt("width")?.takeIf { it>0 }
+            val codedHeight=item.optInt("vheight").takeIf { it>0 }
+                ?: meta?.optInt("vheight")?.takeIf { it>0 }
+                ?: item.optInt("height").takeIf { it>0 }
+                ?: meta?.optInt("height")?.takeIf { it>0 }
+            val shortEdge=if(codedWidth!=null && codedHeight!=null) minOf(codedWidth,codedHeight) else null
+            val height=when {
+                shortEdge!=null && labelHeight>0 -> minOf(labelHeight,shortEdge)
+                shortEdge!=null -> shortEdge
+                else -> labelHeight
+            }
             Rendition(url,height,item)
         }.sortedByDescending { it.height }
         val selected=rows.firstOrNull { it.height<=maxQuality } ?: rows.lastOrNull()

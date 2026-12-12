@@ -330,6 +330,10 @@ class MainActivity: Activity() {
     private var playbackFailureReason: String = ""
     /** 这条原因是哪一集的：换集了它就得跟着走。 */
     private var playbackFailureEpisode: Int = -1
+    /** 单集解码失败后的临时降清上限（仅影响当前失败集，不改全局默认清晰度，切集或手动重试后自动重置）。 */
+    private var episodeQualityCeiling: Int = 0
+    private var episodeQualityCeilingIndex: Int = -1
+    private var episodeAutoDowngrades: Int = 0
     private var lastSaved=0L
     private var quality=""
     private val tick=object: Runnable {
@@ -1563,23 +1567,27 @@ class MainActivity: Activity() {
         // 纵向列表：季度卡自己排成上下一条，焦点图再把这一串和上面的剧集网格接起来 ——
         // 网格最后一行往下落到第一张季度卡、第一张季度卡往上回到网格最后一行。
     }
-    private fun playEpisode(index: Int,position: Long=0,autoplay: Boolean=true,recovering: Boolean=false,chained: Boolean=false) {
+    private fun playEpisode(index: Int,position: Long=0,autoplay: Boolean=true,recovering: Boolean=false,chained: Boolean=false,autoDowngrade: Boolean=false) {
         updater.interrupt()
         // 上一集的弹幕先撤下来 —— 换集到新地址取到之前，画面上不该还飘着旧集的弹幕。
         danmakuSession.stop(); danmakuOverlay?.setItems(emptyList())
         val data=detail ?: return
         val playbackStarted=android.os.SystemClock.elapsedRealtime()
-        val reuse=screen=="player" && player!=null && playerView!=null && !recovering && !playError
+        val reuse=screen=="player" && player!=null && playerView!=null && !recovering && !playError && !autoDowngrade
         library.setWatched(data.series.id,false)
         val selectedIndex=index.coerceIn(0,data.episodes.lastIndex)
+        if((!recovering && !autoDowngrade) || selectedIndex!=episodeQualityCeilingIndex) {
+            episodeQualityCeiling=0; episodeQualityCeilingIndex=-1; episodeAutoDowngrades=0
+        }
+        val effectiveMaxQuality=if(episodeQualityCeilingIndex==selectedIndex && episodeQualityCeiling>0) minOf(library.maxQuality,episodeQualityCeiling) else library.maxQuality
         // 备好的那一集直接拿走：详情页备下的那一集，或者本集播着的时候备下的下一集。
         // 位置不为零也能用 —— 备好的流从头到尾都在，播放器要从哪里读，它就从哪里读。
-        val preparedKey="${data.episodes[selectedIndex]}:${library.maxQuality}"
-        val prepared=if(!recovering) (preparedPage.take(preparedKey) ?: preparedNext.take(preparedKey)) else null
+        val preparedKey="${data.episodes[selectedIndex]}:$effectiveMaxQuality"
+        val prepared=if(!recovering && !autoDowngrade) (preparedPage.take(preparedKey) ?: preparedNext.take(preparedKey)) else null
         // 备着的正是这一集、只是还没备完：把它已经问到的地址取走，别再从头问一遍。
         // 取地址是几波并发请求，那几百毫秒正是备集要替用户省掉的东西；那一兆留给播放器按
         // 自己的节奏拉 —— 两边同时拉同一集的开头，正是备集本想避免的那种抢带宽。
-        val adopted=if(prepared==null && !recovering) adoptAddress("${data.series.id}:${data.episodes[selectedIndex]}:${library.maxQuality}") else null
+        val adopted=if(prepared==null && !recovering && !autoDowngrade) adoptAddress("${data.series.id}:${data.episodes[selectedIndex]}:$effectiveMaxQuality") else null
         if(adopted!=null) android.util.Log.i("HongguoTV","Episode address adopted episode=${selectedIndex+1}")
         val prefetched=prepared
         // 画面开始了，页面那份备集就停掉：它再拉那一兆是在跟画面抢带宽。
@@ -1648,7 +1656,7 @@ class MainActivity: Activity() {
         else { hud.visibility=View.GONE; progressBar.visibility=View.GONE }
         controls.removeAllViews(); controls.visibility=View.GONE; transportPlay=null; sleepButton=null
         syncMediaSession()
-        val requestedId=data.episodes[episodeIndex]; val maxQuality=library.maxQuality; val ticket=generation
+        val requestedId=data.episodes[episodeIndex]; val maxQuality=effectiveMaxQuality; val ticket=generation
         work({ prefetched ?: run {
             // 取址带上一段剧集：一次注册换一整段地址，连着看时不会每集都去注册一次。
             val info=adopted ?: repository.stream(data.series.id,requestedId,maxQuality,data.episodes)
@@ -1834,6 +1842,24 @@ class MainActivity: Activity() {
         saveProgress(); cancelRecovery(); cancelPrefetch()
         playError=true; player?.pause(); progressBar.visibility=View.GONE; hud.visibility=View.VISIBLE; controls.removeAllViews(); controls.visibility=View.VISIBLE; panel=true
         val decoding=problem is PlaybackException && problem.errorCode in 3000..4999
+        // 分集解码失败自动降清续播（#213）：仅对当前集临时降一档并重建播放器/解码器，不修改全局默认清晰度。
+        if(decoding && episodeAutoDowngrades<2) {
+            val parsedQuality=Regex("(\\d+)").find(quality)?.groupValues?.get(1)?.toIntOrNull()
+            val trackShortEdge=player?.videoFormat?.let { fmt -> if(fmt.width>0 && fmt.height>0) minOf(fmt.width,fmt.height) else null }
+            val currentCeiling=if(episodeQualityCeilingIndex==episodeIndex && episodeQualityCeiling>0) minOf(library.maxQuality,episodeQualityCeiling) else library.maxQuality
+            val failedQuality=listOfNotNull(parsedQuality,trackShortEdge,currentCeiling.takeIf { it>0 }).minOrNull() ?: 0
+            val nextCeiling=listOf(1080,720,540,480,360).firstOrNull { it<failedQuality }
+            if(nextCeiling!=null) {
+                episodeQualityCeiling=nextCeiling
+                episodeQualityCeilingIndex=episodeIndex
+                episodeAutoDowngrades++
+                playbackFailureReason="当前清晰度解码失败，已自动降清至 ${nextCeiling}P 续播…"
+                playbackFailureEpisode=episodeIndex
+                android.util.Log.w("HongguoTV","Auto downgrading episode=${episodeIndex+1} after decoder failure (attempt $episodeAutoDowngrades, was ${failedQuality}P -> ${nextCeiling}P)")
+                playEpisode(episodeIndex,retryPosition,retryAutoplay,recovering=true,autoDowngrade=true)
+                return
+            }
+        }
         val retryable=if(problem is PlaybackException) problem.errorCode in 2000..2999 || problem.errorCode==PlaybackException.ERROR_CODE_TIMEOUT else problem is java.io.IOException
         // 「播放失败」和「网络断了」是两回事：前者要换清晰度或换剧，后者等一会儿就好。
         // 说错了，用户就会去按「尝试 720P」——那一下跟网络一点关系都没有。

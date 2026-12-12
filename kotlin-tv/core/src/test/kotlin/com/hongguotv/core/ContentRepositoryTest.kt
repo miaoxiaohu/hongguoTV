@@ -2488,4 +2488,23 @@ class ContentRepositoryTest {
         assertEquals(listOf(1, 2, 3, 4, 5), seasons.map { it.season })
         assertEquals(listOf("1", "2", "3", "4", "5"), seasons.map { it.series.id })
     }
+
+    @Test fun pickStreamCapsFakeHdDefinitionByCodedShortEdge() {
+        val fake1080 = JSONObject()
+            .put("main_url", "https://cdn.example/fake1080.mp4")
+            .put("video_meta", JSONObject().put("definition", "1080p").put("vwidth", 540).put("vheight", 960).put("codec_type", "bytevc1"))
+        val real720 = JSONObject()
+            .put("main_url", "https://cdn.example/real720.mp4")
+            .put("video_meta", JSONObject().put("definition", "720p").put("vwidth", 720).put("vheight", 1280).put("codec_type", "bytevc1"))
+
+        val repoBoth = repository(tab = tabAnswer(fake1080, real720).toString()) { error("unexpected ${it.url}") }
+        val picked = repoBoth.stream("456", "123", 1080)
+        assertEquals("https://cdn.example/real720.mp4", picked.url)
+        assertEquals("720P", picked.quality)
+
+        val repoOnlyFake = repository(tab = tabAnswer(fake1080).toString()) { error("unexpected ${it.url}") }
+        val capped = repoOnlyFake.stream("457", "123", 1080)
+        assertEquals("https://cdn.example/fake1080.mp4", capped.url)
+        assertEquals("540P", capped.quality)
+    }
 }
