@@ -13,6 +13,12 @@
 
 现行播放取址走站方 v5 协议，自 1.0.0 起将易变的协议数据（medusa 明文字段表、magic/sbox、门地址与设备档案）外置到仓库根的 [playback-profile.json](../playback-profile.json)，端上启动时自动拉取覆盖内置默认。早期实测脉络见 [站方取址接口实测](../docs/research/2026-10-28-hongguo-playback-endpoint.md)。
 
+## 1.1.3 修复
+
+- **接入站方同系列分组 ID，修复中途改名多季剧同系列不全**：解析并缓存详情页 `season_info.series_group_id` 与 App v5 搜索卡片 `album_id`，`seasons()` 与搜索顺排优先按同组归并，修复如《大明第一公，李景隆的别样人生》（1–7 季与 8–11 季改名前缀）及《魏家逆子成首辅》（带篇名副标题）等剧同系列剧漏季与搜索拆散的问题；同步包含播放空集防御、动态降清对齐与手机搜索局域网绑定加固。
+
+逐条说明见 [1.1.3 发布说明](RELEASE_1.1.3.md)。正式包沿用同一套发布签名，可直接覆盖安装并保留收藏和观看记录。
+
 ## 1.1.2 修复
 
 - **修复电视端启动闪退**：`SEASON_MARK_TRAILING_NUM` 将仅桌面 JVM 支持的 `\p{IsHan}` 替换为全版本 Android ICU 兼容的显式汉字区间 `\u4E00-\u9FFF\u3400-\u4DBF`，解决安装后启动抛出 `PatternSyntaxException: U_ILLEGAL_ARGUMENT_ERROR` 闪退的问题。

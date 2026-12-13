@@ -2142,9 +2142,13 @@ class ContentRepositoryTest {
         tags: String = """[{"name":"玄幻"},{"name":"修仙"}]""",
         aiUsageType: Int = 0,
         videoCategoryType: String = "",
+        albumId: String = "",
     ): String {
         val vctField = if (videoCategoryType.isNotEmpty()) ""","video_category_type":"$videoCategoryType"""" else ""
-        return """{"book_id":"$id","video_data":[{"series_id":"$id","title":"$title","episode_cnt":$episodes,"cover":"https://example.com/$id.jpg","category_schema":${JSONObject.quote(tags)},"video_detail":{"series_id_str":"$id","series_title":"$title","series_intro":"简介$id","episode_cnt":$episodes,"episode_right_text":"全${episodes}集","series_cover":"https://example.com/$id.jpg","ai_usage_type":$aiUsageType$vctField}}]}"""
+        val groupField = if (albumId.isNotEmpty()) {
+            ""","cell_long_press_action":{"new_long_press_action_card_playlet":[{"selection_id":30,"selection_dislike_report_extra":{"album_id":"$albumId"}}]}"""
+        } else ""
+        return """{"book_id":"$id"$groupField,"video_data":[{"series_id":"$id","title":"$title","episode_cnt":$episodes,"cover":"https://example.com/$id.jpg","category_schema":${JSONObject.quote(tags)},"video_detail":{"series_id_str":"$id","series_title":"$title","series_intro":"简介$id","episode_cnt":$episodes,"episode_right_text":"全${episodes}集","series_cover":"https://example.com/$id.jpg","ai_usage_type":$aiUsageType$vctField}}]}"""
     }
 
     private fun appSearchPageJson(
@@ -2487,6 +2491,42 @@ class ContentRepositoryTest {
         val seasons = repo.seasons(Series("1", "天道余途：苍途问道"))
         assertEquals(listOf(1, 2, 3, 4, 5), seasons.map { it.season })
         assertEquals(listOf("1", "2", "3", "4", "5"), seasons.map { it.series.id })
+    }
+
+    @Test fun seasonsAndSearchMergeRenamedSeasonsViaServerGroupId() {
+        val groupId = "7635567065931205657"
+        val repo = repository(
+            appSearch = {
+                appSearchPageJson(
+                    false, 8, "sid_group", "8",
+                    appSearchRow("11", "大明第一公李景隆的别样人生11", aiUsageType = 1, videoCategoryType = "ai_video", albumId = groupId),
+                    appSearchRow("1", "大明，李景隆的别样人生", aiUsageType = 1, videoCategoryType = "ai_video", albumId = groupId),
+                    appSearchRow("9", "大明第一公，李景隆的别样人生第九季", aiUsageType = 1, videoCategoryType = "ai_video", albumId = groupId),
+                    appSearchRow("7", "大明，李景隆的别样人生第七季", aiUsageType = 1, videoCategoryType = "ai_video", albumId = groupId),
+                    appSearchRow("8", "大明第一公，李景隆的别样人生第八季", aiUsageType = 1, videoCategoryType = "ai_video", albumId = groupId),
+                    appSearchRow("10", "大明第一公，李景隆的别样人生第十季", aiUsageType = 1, videoCategoryType = "ai_video", albumId = groupId),
+                    appSearchRow("91", "大明第一公改之李慕淮的别样人生", aiUsageType = 1),
+                    appSearchRow("92", "大明，朱允熥的别样人生第一季", aiUsageType = 1, videoCategoryType = "ai_video", albumId = "9999999999"),
+                )
+            }
+        ) { request ->
+            when (request.url.encodedPath) {
+                "/detail" ->
+                    """<script>_ROUTER_DATA={"loaderData":{"detail_page":{"seriesDetail":{"series_id":"8","series_name":"大明第一公，李景隆的别样人生第八季","season_info":{"series_group_id":"$groupId"},"vid_list":["101","102"]}}}};</script>"""
+                "/api/search/suggestion/" -> suggestionPage()
+                else -> error("unexpected ${request.url}")
+            }
+        }
+        // 详情页打开第 8 季后缓存 series_group_id，同系列剧应把改名前的第 1、7 季与改名后的第 8–11 季全部归并并按季号升序排列
+        val detail = repo.detail("8")
+        val seasons = repo.seasons(detail.series)
+        assertEquals(listOf(1, 7, 8, 9, 10, 11), seasons.map { it.season })
+        assertEquals(listOf("1", "7", "8", "9", "10", "11"), seasons.map { it.series.id })
+
+        // 搜索新版剧名时，同系列旧名季数也一并拉入命中区并按 1..11 升序排齐，无关剧不误并
+        val search = repo.search("大明第一公，李景隆的别样人生", 1, ContentType.COMIC)
+        assertEquals(6, search.matchedCount)
+        assertEquals(listOf("1", "7", "8", "9", "10", "11"), search.items.take(6).map { it.id })
     }
 
     @Test fun pickStreamCapsFakeHdDefinitionByCodedShortEdge() {

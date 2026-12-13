@@ -103,12 +103,20 @@ internal fun seriesBaseTitle(title: String): String {
  * - 组内季号升序：同系列多季剧聚在一起，按季号从小到大排列（无季号按第 1 季排在显式「第一季」之前，
  *   同季号再按标题与 id 稳定兜底）。
  */
-internal fun orderSeriesBySeason(items: List<Series>): List<Series> {
+internal fun orderSeriesBySeason(
+    items: List<Series>,
+    groupIdOf: (Series) -> String? = { null },
+): List<Series> {
     if (items.size <= 1) return items
     val groups = LinkedHashMap<String, MutableList<Series>>(items.size)
     for (item in items) {
-        val base = normalizeForSearch(seriesBaseTitle(item.title))
-        val key = if (base.isNotEmpty()) base else "\u0000${item.id}"
+        val groupId = groupIdOf(item)?.takeIf { it.isNotEmpty() }
+        val key = if (groupId != null) {
+            "\u0001$groupId"
+        } else {
+            val base = normalizeForSearch(seriesBaseTitle(item.title))
+            if (base.isNotEmpty()) base else "\u0000${item.id}"
+        }
         groups.getOrPut(key) { mutableListOf() }.add(item)
     }
     val out = ArrayList<Series>(items.size)
@@ -408,11 +416,24 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
     private val appSearchTypes=object: LinkedHashMap<String,ContentType>(64,0.75f,true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String,ContentType>?) = size > 1024
     }
+    /** 站方下发的同系列分组 ID（详情页 `season_info.series_group_id` / App v5 搜索卡片 `album_id`）。 */
+    private val seriesGroupIds=object: LinkedHashMap<String,String>(64,0.75f,true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String,String>?) = size > 1024
+    }
     private fun recordAppSearchType(id: String, type: ContentType) = synchronized(searchLock) {
         appSearchTypes[id]=type
     }
     private fun cachedAppSearchType(id: String): ContentType? = synchronized(searchLock) {
         appSearchTypes[id]
+    }
+    private fun recordSeriesGroup(id: String, groupId: String) {
+        val cleanId=id.trim()
+        val cleanGroup=groupId.trim()
+        if(cleanId.isEmpty() || cleanGroup.isEmpty() || cleanGroup=="0" || !cleanGroup.matches(Regex("[0-9]{1,30}"))) return
+        synchronized(searchLock) { seriesGroupIds[cleanId]=cleanGroup }
+    }
+    private fun cachedSeriesGroup(id: String): String? = synchronized(searchLock) {
+        seriesGroupIds[id]
     }
     private fun cachedSiteRows(cacheKey: String): List<Series> = synchronized(searchLock) {
         val entry=searchCache[cacheKey] ?: return emptyList()
@@ -541,9 +562,12 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
     private fun router(url: String) = extractRouter(text(url)).getJSONObject("loaderData")
     private fun card(item: JSONObject): Series {
         val o=item.optJSONObject("video_data") ?: item
+        val id=o.str("series_id")
+        val groupId=o.optJSONObject("season_info")?.str("series_group_id").orEmpty()
+        if(id.isNotEmpty() && groupId.isNotEmpty()) recordSeriesGroup(id,groupId)
         val count=o.optInt("episode_cnt",o.optJSONObject("series_episode_info")?.optInt("episode_cnt",0) ?: 0)
         val tags=o.optJSONArray("tags") ?: o.optJSONArray("category_list") ?: JSONArray()
-        return Series(o.str("series_id"),o.str("series_name").ifEmpty { o.str("series_title").ifEmpty { item.str("name") } },cleanUrl(o.str("series_cover")),o.str("series_intro"),o.str("episode_right_text").ifEmpty { if(count>0) "全 ${count} 集" else "" },(0 until minOf(tags.length(),5)).joinToString(" · ") { tags.optJSONObject(it)?.str("name") ?: tags.optString(it) })
+        return Series(id,o.str("series_name").ifEmpty { o.str("series_title").ifEmpty { item.str("name") } },cleanUrl(o.str("series_cover")),o.str("series_intro"),o.str("episode_right_text").ifEmpty { if(count>0) "全 ${count} 集" else "" },(0 until minOf(tags.length(),5)).joinToString(" · ") { tags.optJSONObject(it)?.str("name") ?: tags.optString(it) })
     }
     private fun valid(rows: List<Series>) = rows.filter { it.id.matches(Regex("[0-9]{1,30}")) && it.title.isNotBlank() }.distinctBy { it.id }
     /**
@@ -762,28 +786,47 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         // up with the server's fuzzy rows would bury nine unrelated dramas under it. When the index
         // finds nothing at all those rows are the only thing left to show, and they are shown whole
         // under the 「以下是同类推荐」 notice instead.
-        val filler = if(localRows.isEmpty()) unseen else unseen.filter { answers(it.title,keyword,truncated) }
+        val orderBySeason = seasonNumber(keyword) == null
+        val groupLookup: (Series) -> String? = { cachedSeriesGroup(it.id) }
+        val filler = if(localRows.isEmpty()) {
+            unseen
+        } else {
+            val directUnseen = unseen.filter { answers(it.title,keyword,truncated) }
+            if(orderBySeason) {
+                val hitGroups = (localRows + directUnseen).mapNotNull(groupLookup).toSet()
+                if(hitGroups.isEmpty()) directUnseen
+                else unseen.filter { answers(it.title,keyword,truncated) || cachedSeriesGroup(it.id) in hitGroups }
+            } else {
+                directUnseen
+            }
+        }
         val window: List<Series>
         val total: Int
         val matched: Int
-        val orderBySeason = seasonNumber(keyword) == null
         if(localRows.isEmpty()) {
             // No index, or the index matched nothing: the server rows are all there is.
             // 命中的排前面，同类推荐排后面。站方搜索结果那一条路给的是十条同类热门，
             // 而新剧常常只在联想建议那一行里 —— 排在十条不相干的后面，就等于没有。
             // 用户未指定具体季号时，同系列多季剧在各自区块内按季号升序排列；若已指明季号则保留相关度先后，避免把目标季压到后面。
-            val rawHits=scoped.filter { answers(it.title,keyword,truncated) }
-            val hits=if(orderBySeason) orderSeriesBySeason(rawHits) else rawHits
+            val rawLiteralHits=scoped.filter { answers(it.title,keyword,truncated) }
+            val rawHits=if(orderBySeason) {
+                val hitGroups=rawLiteralHits.mapNotNull(groupLookup).toSet()
+                if(hitGroups.isEmpty()) rawLiteralHits
+                else scoped.filter { answers(it.title,keyword,truncated) || cachedSeriesGroup(it.id) in hitGroups }
+            } else {
+                rawLiteralHits
+            }
+            val hits=if(orderBySeason) orderSeriesBySeason(rawHits,groupLookup) else rawHits
             val hitIds=hits.mapTo(HashSet()) { it.id }
             val rawRest=scoped.filterNot { it.id in hitIds }
-            val rest=if(orderBySeason) orderSeriesBySeason(rawRest) else rawRest
+            val rest=if(orderBySeason) orderSeriesBySeason(rawRest,groupLookup) else rawRest
             val ordered=hits + rest
             window=ordered.drop((page-1)*SEARCH_PAGE_SIZE).take(SEARCH_PAGE_SIZE)
             total=ordered.size
             matched=hits.size
         } else {
             val rawCombined=localRows + filler
-            val combined=if(orderBySeason) orderSeriesBySeason(rawCombined) else rawCombined
+            val combined=if(orderBySeason) orderSeriesBySeason(rawCombined,groupLookup) else rawCombined
             window=combined.drop((page-1)*SEARCH_PAGE_SIZE).take(SEARCH_PAGE_SIZE)
             // A local hit counts even when the word is only in the tags — 《雾锁情迷》 carries a
             // 「总裁」 tag — otherwise the tab would claim 「站内没有《总裁》」 while listing exactly
@@ -826,6 +869,19 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
             .joinToString(" · ")
     }
 
+    private fun extractAppSearchGroupId(cell: JSONObject, video: JSONObject): String {
+        val detail = video.optJSONObject("video_detail")
+        video.optJSONObject("season_info")?.str("series_group_id")?.takeIf { it.isNotEmpty() }?.let { return it }
+        detail?.optJSONObject("season_info")?.str("series_group_id")?.takeIf { it.isNotEmpty() }?.let { return it }
+        val longPress = cell.optJSONObject("cell_long_press_action") ?: return ""
+        val actions = longPress.optJSONArray("new_long_press_action_card_playlet") ?: return ""
+        for (action in actions.objects()) {
+            val albumId = action.optJSONObject("selection_dislike_report_extra")?.str("album_id").orEmpty()
+            if (albumId.isNotEmpty()) return albumId
+        }
+        return ""
+    }
+
     private fun appSearchCard(cell: JSONObject, video: JSONObject): Series {
         val detail = video.optJSONObject("video_detail")
         val id = video.str("series_id")
@@ -846,12 +902,16 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         val tags = parseCategorySchemaTags(
             video.str("category_schema").ifEmpty { detail?.str("category_schema").orEmpty() }
         )
-        if (id.isNotEmpty() && detail != null) {
-            val inferred = if (
-                detail.str("video_category_type").equals("ai_video", ignoreCase = true) ||
-                detail.optInt("ai_usage_type", 0) > 0
-            ) ContentType.COMIC else ContentType.SHORT
-            recordAppSearchType(id, inferred)
+        if (id.isNotEmpty()) {
+            if (detail != null) {
+                val inferred = if (
+                    detail.str("video_category_type").equals("ai_video", ignoreCase = true) ||
+                    detail.optInt("ai_usage_type", 0) > 0
+                ) ContentType.COMIC else ContentType.SHORT
+                recordAppSearchType(id, inferred)
+            }
+            val groupId = extractAppSearchGroupId(cell, video)
+            if (groupId.isNotEmpty()) recordSeriesGroup(id, groupId)
         }
         return Series(id, title, cover, intro, badge, tags)
     }
@@ -929,7 +989,10 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
     }
 
     private fun hasMultiSeasonCluster(items: List<Series>): Boolean =
-        items.groupingBy { normalizeForSearch(seriesBaseTitle(it.title)) }
+        items.groupingBy { item ->
+            cachedSeriesGroup(item.id)?.let { "\u0001$it" }
+                ?: normalizeForSearch(seriesBaseTitle(item.title))
+        }
             .eachCount()
             .any { (base, count) -> base.isNotEmpty() && count >= 3 }
 
@@ -1077,6 +1140,8 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
             // 不再下发全集纯数字 id。回落站方 App 目录接口拿全量纯数字 item_id。
             directoryEpisodes(id) ?: throw IOException("分集数据异常")
         }
+        val groupId=o.optJSONObject("season_info")?.str("series_group_id").orEmpty()
+        if(groupId.isNotEmpty()) recordSeriesGroup(id,groupId)
         return Detail(card(o).copy(id=id),episodes)
     }
 
@@ -1167,6 +1232,7 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         val collected=mutableListOf<Series>()
         if(local!=null) runCatching { collected+=local.search(base,200) }
         val seenSiteIds=HashSet<String>()
+        var targetGroupId=cachedSeriesGroup(series.id)
         var appPage=appSearchPage(base)
         if(appPage!=null) {
             var p=1
@@ -1174,7 +1240,12 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
                 val current=appPage
                 val fresh=current.items.filter { seenSiteIds.add(it.id) }
                 collected+=fresh
-                val hasRelevant=current.items.any { mentions(it.title,base) || normalizeForSearch(seriesBaseTitle(it.title))==normalizedBase }
+                if(targetGroupId==null) targetGroupId=cachedSeriesGroup(series.id)
+                val hasRelevant=current.items.any {
+                    (targetGroupId!=null && cachedSeriesGroup(it.id)==targetGroupId) ||
+                        mentions(it.title,base) ||
+                        normalizeForSearch(seriesBaseTitle(it.title))==normalizedBase
+                }
                 if(!current.hasMore || fresh.isEmpty() || !hasRelevant || p>=SEASONS_APP_MAX_PAGES) break
                 p++
                 appPage=appSearchPage(base,current.nextOffset,current.searchId,current.passback)
@@ -1192,8 +1263,19 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
             }
         }
         runCatching { collected+=suggestionSearch(siteKeyword) }
+        if(targetGroupId==null) targetGroupId=cachedSeriesGroup(series.id)
         return collected
-            .filter { normalizeForSearch(seriesBaseTitle(it.title))==normalizedBase }
+            .filter { candidate ->
+                val candidateGroup = cachedSeriesGroup(candidate.id)
+                when {
+                    // 优先以站方同系列分组 ID（series_group_id / album_id）归并：
+                    // 1) 同组直接归并（覆盖中途改名前缀、篇名副标题等场景）；
+                    // 2) 双方均有分组 ID 但不同组时绝不误并；
+                    // 3) 仅当至少一方缺少分组 ID（本地索引/联想建议/官网降级）时回退精确基名匹配。
+                    targetGroupId != null && candidateGroup != null -> candidateGroup == targetGroupId
+                    else -> normalizeForSearch(seriesBaseTitle(candidate.title)) == normalizedBase
+                }
+            }
             .distinctBy { it.id }
             .map { SeasonEntry(it,seasonNumber(it.title) ?: 1) }   // 无季号者即第一季
             .sortedWith(

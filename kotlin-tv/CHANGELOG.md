@@ -4,6 +4,14 @@
 
 电视「检查更新」弹窗里那句短说明，取自每份 `RELEASE_<版本>.md` 中 `<!-- notes -->` 与 `<!-- /notes -->` 之间的块，改文件别动标记。
 
+## 1.1.3 · 接入站方同系列分组 ID，修复中途改名多季剧同系列不全
+
+2026-12-13：修复中途改名前缀或带篇名副标题的多季剧（如《大明，李景隆的别样人生》第 1–7 季与《大明第一公，李景隆的别样人生》第 8–11 季、《魏家逆子成首辅》系列）在详情页「同系列剧」和搜索结果中漏季、拆散的问题；同步合入播放空集防御、动态降清对齐与手机搜索局域网绑定加固。
+[完整说明](RELEASE_1.1.3.md)
+
+- **`ContentRepository.kt`（`seriesGroupIds` / `seasons()` / `search()` / `orderSeriesBySeason()`）**：提取并缓存详情页 `season_info.series_group_id` 与 App v5 搜索卡片 `album_id`，同系列剧与搜索顺排优先按站方分组 ID 归并，缺少分组 ID 时回退精确基名匹配。
+- 单测与验证：新增 `seasonsAndSearchMergeRenamedSeasonsViaServerGroupId`；`:core:test`、`:core:installDist`、`:app:testDebugUnitTest`、`:app:lintRelease`、`:app:compileReleaseKotlin` 全绿；实网验证《大明第一公，李景隆的别样人生》与《魏家逆子成首辅》均完整返回全部 11 季。
+
 ## 1.1.2 · 修复 Android 真机正则 `\p{IsHan}` 导致启动闪退
 
 2026-12-12：修复 `1.0.8` / `1.1.1` 在 Android TV（红米电视等 Android ICU 正则引擎）上启动即闪退的问题。
