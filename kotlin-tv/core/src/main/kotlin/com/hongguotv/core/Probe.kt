@@ -78,44 +78,122 @@ private fun run(args: Array<String>, report: ProbeReport) {
     // The control is not optional. Both endpoints answer 200, and a banned fingerprint is also a
     // 200 with an empty body, so without a known-good request in the same run there is nothing to
     // tell "refused" apart from "we got blocked".
-    if(args.contains("--appsearch")) {
-        val signer=Signer()
-        val keyword=args.firstOrNull { !it.startsWith("--") } ?: "总裁"
-        val http=repository.http
-
-        fun call(label: String,url: String,headers: Map<String,String>,body: ByteArray?) {
-            try {
-                val request=okhttp3.Request.Builder().url(url)
-                headers.forEach { (k,v) -> request.header(k,v) }
-                body?.let { request.post(it.toRequestBody("application/json; charset=utf-8".toMediaType())) }
-                val bytes=http.newCall(request.build()).execute().use { response -> readBody(response) }
-                say("[$label] bytes=${bytes.size} :: ${String(bytes,0,minOf(160,bytes.size)).replace(Regex("\\s+")," ")}")
-            } catch(e: Exception) {
-                say("[$label] FAILED ${e.javaClass.simpleName}: ${e.message?.take(110)}")
+    val appSearchArg = args.firstOrNull { it == "--appsearch" || it.startsWith("--appsearch=") }
+    if (appSearchArg != null) {
+        val keyword = appSearchArg.removePrefix("--appsearch").removePrefix("=").ifBlank {
+            args.firstOrNull { !it.startsWith("--") } ?: "总裁"
+        }
+        val http = repository.http
+        val hosts = PlaybackProfiles.active.v5.tabGate.hosts
+        try {
+            val identity = PlaybackDevice.register(http, System.currentTimeMillis())
+            say("关键词：$keyword  device_id=${identity.deviceId}  iid=${identity.iid}")
+            for (host in hosts) {
+                val started = System.currentTimeMillis()
+                try {
+                    val body = V5Playback.searchTab(
+                        client = http,
+                        identity = identity,
+                        query = keyword,
+                        offset = 0,
+                        searchId = "",
+                        passback = "",
+                        now = started,
+                        host = host,
+                    )
+                    val bytes = body.toByteArray(Charsets.UTF_8).size
+                    val root = runCatching { JSONObject(body) }.getOrNull()
+                    val code = when {
+                        root == null -> -1
+                        root.has("code") -> root.optInt("code", -1)
+                        root.has("Code") -> root.optInt("Code", -1)
+                        else -> 0
+                    }
+                    val tabs = root?.optJSONArray("search_tabs")
+                        ?: root?.optJSONObject("data")?.optJSONArray("search_tabs")
+                    val tab = tabs?.let { arr ->
+                        (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+                            .firstOrNull { it.optInt("tab_type", -1) == 29 }
+                    }
+                    val cells = tab?.optJSONArray("data")
+                    var rawCards = 0
+                    var filteredCards = 0
+                    var shortCards = 0
+                    var comicCards = 0
+                    val seenIds = HashSet<String>()
+                    val details = mutableListOf<String>()
+                    if (cells != null) {
+                        for (i in 0 until cells.length()) {
+                            val cell = cells.optJSONObject(i) ?: continue
+                            val videos = mutableListOf<Pair<JSONObject, JSONObject>>()
+                            val direct = cell.optJSONArray("video_data")
+                            if (direct != null && direct.length() > 0) {
+                                for (j in 0 until direct.length()) direct.optJSONObject(j)?.let { videos += cell to it }
+                            } else {
+                                val lynxRaw = cell.optString("lynx_data", "")
+                                if (lynxRaw.isNotEmpty()) {
+                                    val lynx = runCatching { JSONObject(lynxRaw) }.getOrNull()
+                                    val subCells = lynx?.optJSONArray("cell_data")
+                                    if (subCells != null) {
+                                        for (j in 0 until subCells.length()) {
+                                            val sub = subCells.optJSONObject(j) ?: continue
+                                            val sv = sub.optJSONArray("video_data") ?: continue
+                                            for (k in 0 until sv.length()) sv.optJSONObject(k)?.let { videos += sub to it }
+                                        }
+                                    }
+                                }
+                            }
+                            for ((owner, v) in videos) {
+                                rawCards++
+                                val vd = v.optJSONObject("video_detail")
+                                val id = v.optString("series_id", "")
+                                    .ifEmpty { vd?.optString("series_id_str", "").orEmpty() }
+                                    .ifEmpty { owner.optString("book_id", "") }
+                                val title = vd?.optString("series_title", "").orEmpty()
+                                    .ifEmpty { v.optString("title", "") }
+                                    .ifEmpty { owner.optString("cell_name", "") }
+                                val catType = vd?.optString("video_category_type", "").orEmpty()
+                                val aiUsage = vd?.optInt("ai_usage_type", -1) ?: -1
+                                val isValid = id.matches(Regex("[0-9]{1,30}")) && title.isNotBlank() && seenIds.add(id)
+                                if (isValid) {
+                                    filteredCards++
+                                    val isComic = catType.equals("ai_video", ignoreCase = true) || aiUsage > 0
+                                    if (isComic) comicCards++ else shortCards++
+                                }
+                                if (details.size < 25) {
+                                    details += "  #$rawCards id=$id valid=$isValid cat=$catType ai=$aiUsage title=$title"
+                                }
+                            }
+                        }
+                    }
+                    say("[$host] http=200 code=$code bytes=$bytes cells=${cells?.length() ?: 0} rawCards=$rawCards filtered=$filteredCards (short=$shortCards comic=$comicCards) elapsedMs=${System.currentTimeMillis() - started}")
+                    details.forEach(say)
+                    if (rawCards == 0 && bytes > 0) {
+                        val tabSummary = tabs?.let { arr ->
+                            (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }.joinToString(", ") { t ->
+                                val d = t.optJSONArray("data")
+                                "tab(${t.optInt("tab_type")}:${t.optString("title")})=${d?.length() ?: "null"}"
+                            }
+                        } ?: "no search_tabs"
+                        say("  tabs=[$tabSummary]")
+                        say("  snippet=${body.take(400).replace(Regex("\\s+"), " ")}")
+                    }
+                    if (filteredCards > 0 || cells != null) break
+                } catch (e: HttpStatusException) {
+                    say("[$host] http=${e.code} bytes=0 rawCards=0 filtered=0")
+                } catch (e: Exception) {
+                    say("[$host] FAILED ${e.javaClass.simpleName}: ${e.message?.take(120)}")
+                }
             }
+            val shortSearch = repository.search(keyword, 1, ContentType.SHORT)
+            val comicSearch = repository.search(keyword, 1, ContentType.COMIC)
+            say("repository.search(SHORT): ${shortSearch.items.size} 条, matched=${shortSearch.matchedCount}, total=${shortSearch.totalHits}")
+            shortSearch.items.take(5).forEachIndexed { i, s -> say("  SHORT#${i+1} id=${s.id} title=${s.title} tags=${s.tags}") }
+            say("repository.search(COMIC): ${comicSearch.items.size} 条, matched=${comicSearch.matchedCount}, total=${comicSearch.totalHits}")
+            comicSearch.items.take(5).forEachIndexed { i, s -> say("  COMIC#${i+1} id=${s.id} title=${s.title} tags=${s.tags}") }
+        } finally {
+            http.connectionPool.evictAll(); http.dispatcher.executorService.shutdown()
         }
-
-        fun control(): String {
-            val sample=repository.home(1,ContentType.SHORT).items.firstOrNull() ?: return "no catalogue row"
-            val episode=repository.detail(sample.id).episodes.firstOrNull() ?: return "no episode id"
-            val payload="""{"biz_param":{"detail_page_version":0,"device_level":3,"disable_digg_stat":false,"need_all_video_definition":true,"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":1024},"video_id":"$episode"}""".toByteArray()
-            val signed=signer.sign(ContentRepository.VIDEO_MODEL_API,VendorConstants.newDevice(),payload)
-            call("control video_model",signed.url,signed.headers,payload)
-            return repository.stream(sample.id,episode).let { "stream OK ${it.quality}" }
-        }
-        say("control: ${control()}")
-
-        val base="https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/search/tab/v/"
-        // The url and the headers must come from one signing pass: x-medusa embeds the device_id
-        // that is also in the query, and a mismatch makes the server drop the response silently.
-        val getSigned=signer.sign(base,VendorConstants.newDevice().toMutableMap().apply { put("query",keyword) })
-        call("GET query",getSigned.url,getSigned.headers,null)
-        val body="""{"query":"$keyword","offset":0,"count":20}""".toByteArray()
-        val postSigned=signer.sign(base,VendorConstants.newDevice(),body)
-        call("POST body",postSigned.url,postSigned.headers,body)
-
-        say("control again: ${control()}")
-        http.connectionPool.evictAll(); http.dispatcher.executorService.shutdown()
         return
     }
 

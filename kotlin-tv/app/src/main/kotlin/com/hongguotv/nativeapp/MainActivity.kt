@@ -1572,6 +1572,7 @@ class MainActivity: Activity() {
         // 上一集的弹幕先撤下来 —— 换集到新地址取到之前，画面上不该还飘着旧集的弹幕。
         danmakuSession.stop(); danmakuOverlay?.setItems(emptyList())
         val data=detail ?: return
+        if(data.episodes.isEmpty()) return
         val playbackStarted=android.os.SystemClock.elapsedRealtime()
         val reuse=screen=="player" && player!=null && playerView!=null && !recovering && !playError && !autoDowngrade
         library.setWatched(data.series.id,false)
@@ -1842,27 +1843,25 @@ class MainActivity: Activity() {
         saveProgress(); cancelRecovery(); cancelPrefetch()
         playError=true; player?.pause(); progressBar.visibility=View.GONE; hud.visibility=View.VISIBLE; controls.removeAllViews(); controls.visibility=View.VISIBLE; panel=true
         val decoding=problem is PlaybackException && problem.errorCode in 3000..4999
+        val parsedQuality=Regex("(\\d+)").find(quality)?.groupValues?.get(1)?.toIntOrNull()
+        val trackShortEdge=player?.videoFormat?.let { fmt -> if(fmt.width>0 && fmt.height>0) minOf(fmt.width,fmt.height) else null }
+        val currentCeiling=if(episodeQualityCeilingIndex==episodeIndex && episodeQualityCeiling>0) minOf(library.maxQuality,episodeQualityCeiling) else library.maxQuality
+        val currentQuality=listOfNotNull(parsedQuality,trackShortEdge,currentCeiling.takeIf { it>0 }).minOrNull() ?: 0
+        val nextCeiling=listOf(1080,720,540,480,360).firstOrNull { it<currentQuality }
         // 分集解码失败自动降清续播（#213）：仅对当前集临时降一档并重建播放器/解码器，不修改全局默认清晰度。
-        if(decoding && episodeAutoDowngrades<2) {
-            val parsedQuality=Regex("(\\d+)").find(quality)?.groupValues?.get(1)?.toIntOrNull()
-            val trackShortEdge=player?.videoFormat?.let { fmt -> if(fmt.width>0 && fmt.height>0) minOf(fmt.width,fmt.height) else null }
-            val currentCeiling=if(episodeQualityCeilingIndex==episodeIndex && episodeQualityCeiling>0) minOf(library.maxQuality,episodeQualityCeiling) else library.maxQuality
-            val failedQuality=listOfNotNull(parsedQuality,trackShortEdge,currentCeiling.takeIf { it>0 }).minOrNull() ?: 0
-            val nextCeiling=listOf(1080,720,540,480,360).firstOrNull { it<failedQuality }
-            if(nextCeiling!=null) {
-                episodeQualityCeiling=nextCeiling
-                episodeQualityCeilingIndex=episodeIndex
-                episodeAutoDowngrades++
-                playbackFailureReason="当前清晰度解码失败，已自动降清至 ${nextCeiling}P 续播…"
-                playbackFailureEpisode=episodeIndex
-                android.util.Log.w("HongguoTV","Auto downgrading episode=${episodeIndex+1} after decoder failure (attempt $episodeAutoDowngrades, was ${failedQuality}P -> ${nextCeiling}P)")
-                playEpisode(episodeIndex,retryPosition,retryAutoplay,recovering=true,autoDowngrade=true)
-                return
-            }
+        if(decoding && episodeAutoDowngrades<2 && nextCeiling!=null) {
+            episodeQualityCeiling=nextCeiling
+            episodeQualityCeilingIndex=episodeIndex
+            episodeAutoDowngrades++
+            playbackFailureReason="当前清晰度解码失败，已自动降清至 ${nextCeiling}P 续播…"
+            playbackFailureEpisode=episodeIndex
+            android.util.Log.w("HongguoTV","Auto downgrading episode=${episodeIndex+1} after decoder failure (attempt $episodeAutoDowngrades, was ${currentQuality}P -> ${nextCeiling}P)")
+            playEpisode(episodeIndex,retryPosition,retryAutoplay,recovering=true,autoDowngrade=true)
+            return
         }
         val retryable=if(problem is PlaybackException) problem.errorCode in 2000..2999 || problem.errorCode==PlaybackException.ERROR_CODE_TIMEOUT else problem is java.io.IOException
         // 「播放失败」和「网络断了」是两回事：前者要换清晰度或换剧，后者等一会儿就好。
-        // 说错了，用户就会去按「尝试 720P」——那一下跟网络一点关系都没有。
+        // 说错了，用户就会去按「尝试降清」——那一下跟网络一点关系都没有。
         val offline=isNetworkFailure(problem)
         // 地址没拿到和画面播不了也是两回事：前者再问一次就好，后者才要换清晰度。
         val sample=problem as? SampleClipException
@@ -1884,8 +1883,14 @@ class MainActivity: Activity() {
         retryNotBeforeMs=registration?.retryAfterMs ?: 0L
         val actions=row(); controls.addView(actions)
         addButton(actions,"立即重试") { playEpisode(episodeIndex,retryPosition,retryAutoplay) }.requestFocus()
-        // 地址没拿到的时候，换清晰度没有意义 —— 那是另一个问题，别把用户引过去。
-        if(sample==null && registration==null && lookup==null) addButton(actions,"尝试 720P") { library.maxQuality=720; playEpisode(episodeIndex,retryPosition,retryAutoplay) }
+        // 地址没拿到的时候，换清晰度没有意义 —— 那是另一个问题，别把用户引过去；已是最低档时也不再显示降清按钮。
+        if(sample==null && registration==null && lookup==null && nextCeiling!=null) {
+            addButton(actions,"尝试 ${nextCeiling}P") {
+                episodeQualityCeiling=nextCeiling
+                episodeQualityCeilingIndex=episodeIndex
+                playEpisode(episodeIndex,retryPosition,retryAutoplay,autoDowngrade=true)
+            }
+        }
         addButton(actions,"返回选集") { returnToDetail(true) }
         if(retryable && !sleepStopped) {
             addButton(controls,"停止自动重试") { cancelRecovery(); playbackText.text=withFailureReason("自动重试已停止，观看位置已保留。") }

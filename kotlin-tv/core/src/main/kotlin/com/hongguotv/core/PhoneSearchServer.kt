@@ -36,8 +36,9 @@ class PhoneSearchServer(
     private val stopped=AtomicBoolean(false)
     private val consumed=AtomicBoolean(false)
     private val expiredNotified=AtomicBoolean(false)
-    private val localAddress=InetAddress.getByName(address).also { require(it.isLoopbackAddress || it.isSiteLocalAddress) }.hostAddress
-    private val listener=ServerSocket(0,4).apply { soTimeout=500 }
+    private val local=InetAddress.getByName(address).also { require(it.isLoopbackAddress || it.isSiteLocalAddress) }
+    private val localAddress=local.hostAddress
+    private val listener=ServerSocket(0,4,local).apply { soTimeout=500 }
     private val deadline=System.nanoTime()+ttlMillis.coerceIn(1,DEFAULT_TTL_MILLIS)*1_000_000
     // 端口活得比会话久：会话过期之后还要再撑一段，好让手机收到一句提示而不是超时。
     private val hardDeadline=deadline+GRACE_MILLIS*1_000_000
