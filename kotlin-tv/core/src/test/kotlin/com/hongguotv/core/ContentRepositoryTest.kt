@@ -2547,4 +2547,52 @@ class ContentRepositoryTest {
         assertEquals("https://cdn.example/fake1080.mp4", capped.url)
         assertEquals("540P", capped.quality)
     }
+
+    @Test fun detailRetriesOnAcrawlerChallengeAndSucceeds() {
+        var detailCalls = 0
+        val challengeHtml = "<html><body><script>window.byted_acrawler.init({aid:99999999});var __ac_nonce='a',__ac_signature='b';</script></body></html>"
+        val repo = repository { request ->
+            when (request.url.encodedPath) {
+                "/detail" -> {
+                    detailCalls++
+                    if (detailCalls == 1) challengeHtml
+                    else """<script>_ROUTER_DATA={"loaderData":{"detail_page":{"seriesDetail":{"series_id":"7503745441910017049","series_name":"测试剧","vid_list":["1001","1002"]}}}};</script>"""
+                }
+                else -> error("unexpected ${request.url}")
+            }
+        }
+        val detail = repo.detail("7503745441910017049")
+        assertEquals(2, detailCalls)
+        assertEquals("测试剧", detail.series.title)
+        assertEquals(listOf("1001", "1002"), detail.episodes)
+    }
+
+    @Test fun detailFallsBackToDirectoryApiWhenWebPagePersistsAcrawlerChallenge() {
+        var detailCalls = 0
+        var dirCalls = 0
+        val challengeHtml = "<html><body><script>window.byted_acrawler.init({aid:99999999});var __ac_nonce='a',__ac_signature='b';</script></body></html>"
+        val repo = repository { request ->
+            when (request.url.encodedPath) {
+                "/detail" -> {
+                    detailCalls++
+                    challengeHtml
+                }
+                "/reading/bookapi/directory/all_items/v/" -> {
+                    dirCalls++
+                    assertEquals("7503745441910017049", request.url.queryParameter("book_id"))
+                    """{"code":0,"message":"SUCCESS","data":{"book_info":{"book_name":"回落剧名","abstract":"回落简介","thumb_url":"https://img.example/cover.jpg","serial_count":"2","tags":"都市,爱情"},"item_data_list":[{"item_id":"2001","title":"第1集"},{"item_id":"2002","title":"第2集"}]}}"""
+                }
+                else -> error("unexpected ${request.url}")
+            }
+        }
+        val detail = repo.detail("7503745441910017049")
+        assertEquals(4, detailCalls)
+        assertEquals(1, dirCalls)
+        assertEquals("回落剧名", detail.series.title)
+        assertEquals("回落简介", detail.series.description)
+        assertEquals("https://img.example/cover.jpg", detail.series.cover)
+        assertEquals("全 2 集", detail.series.badge)
+        assertEquals("都市 · 爱情", detail.series.tags)
+        assertEquals(listOf("2001", "2002"), detail.episodes)
+    }
 }

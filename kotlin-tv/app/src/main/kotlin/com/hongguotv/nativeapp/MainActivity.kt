@@ -1438,16 +1438,19 @@ class MainActivity: Activity() {
         invalidatePage(); releaseCatalogViews(); screen="detail"; directPlayback=resume; detail=null; synopsisExpanded=false; seasonsHolder=null
         val body=base(series.title); message(body,"正在加载剧集…")
         work({ repository.detail(series.id) }, { result ->
-            detail=result; library.observeFavorite(series.id,result.episodes.size,System.currentTimeMillis(),acknowledge=true)
+            val resolved=if(series.cover.isNotBlank() && (result.series.cover.isBlank() || result.series.cover.contains(".heic",ignoreCase=true))) {
+                result.copy(series=result.series.copy(cover=series.cover))
+            } else result
+            detail=resolved; library.observeFavorite(series.id,resolved.episodes.size,System.currentTimeMillis(),acknowledge=true)
             val progress=library.progress(series.id)
-            val target=ResumePlayback.target(result.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true)
+            val target=ResumePlayback.target(resolved.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true)
             episodeIndex=target.index; group=episodeIndex/20
             // 详情页一打开就把用户马上要看的那一集备上：这一刻网络是空的，画面还没开始播。
             // 按播放的时候地址和首包都已经在手上了，不必再从头问一遍地址、等一遍首包。
             // 计费网络不备：那一兆是白花的，用户还没说要播。
-            if(!resume&&result.episodes.isNotEmpty()&&!connectivity.isActiveNetworkMetered) prepareEpisode(result.series.id,result.episodes[target.index],library.maxQuality,preparedPage,pagePreparation,window=result.episodes)
+            if(!resume&&resolved.episodes.isNotEmpty()&&!connectivity.isActiveNetworkMetered) prepareEpisode(resolved.series.id,resolved.episodes[target.index],library.maxQuality,preparedPage,pagePreparation,window=resolved.episodes)
             if(resume) playEpisode(target.index,target.position,autoplay=detailAutoplay) else showDetail(false)
-        }, { problem -> error(body,problem) { openDetail(series,resume,detailAutoplay) } })
+        }, { problem -> body.removeAllViews(); error(body,problem) { openDetail(series,resume,detailAutoplay) } })
     }
     private fun showDetail(focusEpisode: Boolean) {
         invalidatePage(); releaseCatalogViews(); screen="detail"; val data=detail ?: return showCatalog()

@@ -4,6 +4,15 @@
 
 电视「检查更新」弹窗里那句短说明，取自每份 `RELEASE_<版本>.md` 中 `<!-- notes -->` 与 `<!-- /notes -->` 之间的块，改文件别动标记。
 
+## 1.1.4 · 修复进剧详情页高频卡在「正在加载剧集」需手动重试的问题
+
+2026-12-16：修复进入剧集详情页时因官网高频返回 `byted_acrawler` 挑战页导致失败并残留在「正在加载剧集」需点重试的问题，增加官网挑战页自动清池重试与 App 目录接口详情回落。
+[完整说明](RELEASE_1.1.4.md)
+
+- **`ContentRepository.kt`（`siteHtml()` / `detail()` / `directoryDetail()`）**：识别 `byted_acrawler` / `__ac_nonce` 挑战页自动清连接池重试（最多 4 次，覆盖详情、首页分类、热播榜、网页播放页）；详情页重试仍失败时直接回落 `/reading/bookapi/directory/all_items/v/` 的 `book_info` + `item_data_list` 组装详情与分集。
+- **`MainActivity.kt`（`openDetail()`）**：失败回调先清掉「正在加载剧集…」再渲染错误与重试按钮；回落接口返回 `.heic`/空封面时保留卡片原有封面兼容 Android 8。
+- 单测与验证：新增 2 组回归单测；`:core:test`、`:core:installDist`、`:app:testDebugUnitTest`、`:app:assembleRelease` 全绿；实网 `core.bat detail` 连续 5 次 5/5 一次成功。
+
 ## 1.1.3 · 接入站方同系列分组 ID，修复中途改名多季剧同系列不全
 
 2026-12-13：修复中途改名前缀或带篇名副标题的多季剧（如《大明，李景隆的别样人生》第 1–7 季与《大明第一公，李景隆的别样人生》第 8–11 季、《魏家逆子成首辅》系列）在详情页「同系列剧」和搜索结果中漏季、拆散的问题；同步合入播放空集防御、动态降清对齐与手机搜索局域网绑定加固。

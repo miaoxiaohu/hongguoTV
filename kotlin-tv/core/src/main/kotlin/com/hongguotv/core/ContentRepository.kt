@@ -559,7 +559,22 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
             String(bytes,Charsets.UTF_8)
         }
     }
-    private fun router(url: String) = extractRouter(text(url)).getJSONObject("loaderData")
+    private fun siteHtml(url: String, client: OkHttpClient = http): String {
+        var html=text(url,client=client)
+        var attempt=1
+        while(attempt<SITE_CHALLENGE_MAX_ATTEMPTS && isAcrawlerChallenge(html)) {
+            client.connectionPool.evictAll()
+            try { Thread.sleep(SITE_CHALLENGE_RETRY_DELAY_MS * attempt) }
+            catch(_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw CancelledException()
+            }
+            html=text(url,client=client)
+            attempt++
+        }
+        return html
+    }
+    private fun router(url: String) = extractRouter(siteHtml(url)).getJSONObject("loaderData")
     private fun card(item: JSONObject): Series {
         val o=item.optJSONObject("video_data") ?: item
         val id=o.str("series_id")
@@ -604,7 +619,7 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         for(route in type.routes) {
             var page=1
             while(page<=MAX_RANK_PAGES) {
-                val board=try { HotRank.parse(text("$site/rank/${route.rankPath}?page=$page"),page,route) }
+                val board=try { HotRank.parse(siteHtml("$site/rank/${route.rankPath}?page=$page"),page,route) }
                 catch(e: Exception) { if(failure==null) failure=e; break }
                 if(board.items.isEmpty()) break
                 boards+=board
@@ -1129,7 +1144,20 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
     }
     fun detail(id: String): Detail {
         require(id.matches(Regex("[0-9]{1,30}")))
-        val o=router("$site/detail?series_id=$id").optJSONObject("detail_page")?.optJSONObject("seriesDetail") ?: throw IOException("剧集详情暂不可用")
+        val o=try {
+            router("$site/detail?series_id=$id").optJSONObject("detail_page")?.optJSONObject("seriesDetail")
+        } catch(e: CancelledException) {
+            throw e
+        } catch(e: Exception) {
+            // 2026-12-16 实测：官网详情页高频返回 byted_acrawler WAF 挑战页（无 _ROUTER_DATA）。
+            // 重试仍未拿到官网页时，回落站方 App 目录接口（同时含 book_info 与全量 item_data_list）。
+            directoryDetail(id)?.let { return it }
+            throw e
+        }
+        if(o==null) {
+            directoryDetail(id)?.let { return it }
+            throw IOException("剧集详情暂不可用")
+        }
         val raw=o.optJSONArray("vid_list")
         val numeric=Regex("[0-9]{1,30}")
         val webEpisodes=raw?.let { arr -> (0 until arr.length()).map { arr.optString(it) } }.orEmpty()
@@ -1150,13 +1178,13 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      *
      * 先试 v4 签名（免设备注册，不消耗发号配额）；空答或失败再退到 v5 签名（复用已注册身份）。
      */
-    private fun directoryEpisodes(bookId: String): List<String>? {
+    private fun <T> queryDirectory(bookId: String, parse: (String) -> T?): T? {
         val hosts=PlaybackProfiles.active.v5.tabGate.hosts
         for(host in hosts) {
             val text=try { directoryItemsV4(host,bookId) }
             catch(e: CancelledException) { throw e }
             catch(_: Exception) { "" }
-            parseDirectoryEpisodes(text)?.let { return it }
+            parse(text)?.let { return it }
         }
         val identity=try { playbackIdentity() }
         catch(e: CancelledException) { throw e }
@@ -1165,9 +1193,28 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
             val text=try { addressLookup { client -> V5Playback.directoryItems(client,identity,bookId,clock(),host) } }
             catch(e: CancelledException) { throw e }
             catch(_: Exception) { "" }
-            parseDirectoryEpisodes(text)?.let { return it }
+            parse(text)?.let { return it }
         }
         return null
+    }
+
+    private fun directoryEpisodes(bookId: String): List<String>? = queryDirectory(bookId, ::parseDirectoryEpisodes)
+
+    private fun directoryDetail(bookId: String): Detail? = queryDirectory(bookId) { parseDirectoryDetail(bookId, it) }
+
+    private fun parseDirectoryDetail(bookId: String, text: String): Detail? {
+        val episodes=parseDirectoryEpisodes(text) ?: return null
+        val bookInfo=runCatching { JSONObject(text).optJSONObject("data")?.optJSONObject("book_info") }.getOrNull() ?: return null
+        val title=bookInfo.str("book_name").ifEmpty { bookInfo.str("original_book_name") }
+        if(title.isBlank()) return null
+        val cover=cleanUrl(bookInfo.str("thumb_url").ifEmpty { bookInfo.str("detail_page_thumb_url") })
+        val description=bookInfo.str("book_abstract_v2").ifEmpty { bookInfo.str("abstract") }
+        val count=bookInfo.optInt("serial_count",episodes.size)
+        val badge=if(count>0) "全 $count 集" else ""
+        val tags=parseCategorySchemaTags(bookInfo.str("category_schema")).ifEmpty {
+            bookInfo.str("tags").split(',').map { it.trim() }.filter { it.isNotEmpty() }.take(5).joinToString(" · ")
+        }
+        return Detail(Series(bookId,title,cover,description,badge,tags),episodes)
     }
 
     private fun directoryItemsV4(host: String, bookId: String): String {
@@ -2128,7 +2175,7 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         return StreamInfo(url,key,quality)
     }
     private fun webStream(seriesId: String, id: String, maxQuality: Int): StreamInfo {
-        val html=try { addressLookup { client -> text("$site/player/$seriesId/$id",client=client) } }
+        val html=try { addressLookup { client -> siteHtml("$site/player/$seriesId/$id",client=client) } }
         catch(e: HttpStatusException) { if(e.code==404) throw PublicPageHasNoEpisodeException(); throw e }
         val raw=Regex("\"contentUrl\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.get(1)
             ?: Regex("\"main_url\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.get(1)
@@ -2440,6 +2487,10 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         private const val SEASONS_MAX_PAGES = 8
         private const val SEARCH_CACHE_TTL_MS = 5 * 60_000L
         private const val SUGGESTION_RETRY_DELAY_MS = 200L
+        private const val SITE_CHALLENGE_MAX_ATTEMPTS = 4
+        private const val SITE_CHALLENGE_RETRY_DELAY_MS = 150L
+        internal fun isAcrawlerChallenge(html: String): Boolean =
+            !html.contains("_ROUTER_DATA") && (html.contains("byted_acrawler") || (html.contains("__ac_nonce") && html.contains("__ac_signature")))
         fun extractRouter(html: String): JSONObject {
             val marker=html.indexOf("_ROUTER_DATA"); if(marker<0) throw IOException("页面没有内容数据")
             val first=html.indexOf('{',marker); if(first<0) throw IOException("页面数据格式错误")

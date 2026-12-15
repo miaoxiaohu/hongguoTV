@@ -2,7 +2,7 @@
 
 面向 Android TV 的非官方红果短剧 **Kotlin 原生独立客户端**（Android 原生 View + Media3）。安装单个 APK、联网即可使用，**无需部署 Node / Docker，也无需填写服务器地址**。
 
-**[下载最新正式版 APK (`kotlin-v1.1.3`)](https://github.com/miaoxiaohu/hongguoTV/releases/latest)** · [完整更新日志](kotlin-tv/CHANGELOG.md) · [原生版详细说明](kotlin-tv/README.md) · [自动更新与发版链路](kotlin-tv/AUTO_UPDATES.md)
+**[下载最新正式版 APK (`kotlin-v1.1.4`)](https://github.com/miaoxiaohu/hongguoTV/releases/latest)** · [完整更新日志](kotlin-tv/CHANGELOG.md) · [原生版详细说明](kotlin-tv/README.md) · [自动更新与发版链路](kotlin-tv/AUTO_UPDATES.md)
 
 ## 核心特性
 
@@ -18,7 +18,7 @@
 1. 前往 **[最新发布页](https://github.com/miaoxiaohu/hongguoTV/releases/latest)** 下载 `hongguotv-kotlin-*-android8.apk`（每个正式版本均由 GitHub Actions 自动签名构建，附带 APK、源码 ZIP、`update.json` 与 `SHA256SUMS`）。
 2. 通过 U 盘、局域网传输或 ADB 安装到电视：
    ```sh
-   adb install -r hongguotv-kotlin-1.1.3-android8.apk
+   adb install -r hongguotv-kotlin-1.1.4-android8.apk
    ```
 
 **安装注意：**
@@ -29,7 +29,8 @@
 
 | 版本 | 说明 |
 | :--- | :--- |
-| **kotlin-v1.1.3** | 接入站方同系列分组 ID（`series_group_id` / `album_id`），修复中途改名前缀或带篇名副标题的多季剧（如《大明第一公，李景隆的别样人生》全 11 季）同系列剧漏季与搜索拆散；含播放空集防御与动态降清加固 |
+| **kotlin-v1.1.4** | 修复进剧详情页高频返回官网反爬挑战页导致停在「正在加载剧集」需手动重试的问题（新增挑战页自动清池重试 + App 目录接口详情回落，修复加载提示残留） |
+| kotlin-v1.1.3 | 接入站方同系列分组 ID（`series_group_id` / `album_id`），修复中途改名前缀或带篇名副标题的多季剧（如《大明第一公，李景隆的别样人生》全 11 季）同系列剧漏季与搜索拆散；含播放空集防御与动态降清加固 |
 | kotlin-v1.1.2 | 修复 Android ICU 正则不支持 `\p{IsHan}` 导致的电视端启动闪退问题（改用显式汉字区间 `\u4E00-\u9FFF\u3400-\u4DBF`） |
 | kotlin-v1.1.1 | 恢复 1.0.8 经典界面，移植上游 0.16.36 分集解码失败自动降清续播（#213）与虚标高清片源按编码短边封顶（#206） |
 | kotlin-v1.0.8 | 季号与基础剧名解析支持末尾裸数字、括号数字与「第N部」（附防误判约束），修复如《天道余途：苍途问道》等剧「同系列剧」漏显与搜索乱序 |
