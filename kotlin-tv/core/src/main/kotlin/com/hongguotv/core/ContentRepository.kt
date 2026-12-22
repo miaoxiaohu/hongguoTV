@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.core
 
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -249,7 +250,7 @@ data class CatalogPage(
 /**
  * A playable stream.
  */
-data class StreamInfo(val url: String, val key: ByteArray?, val quality: String)
+data class StreamInfo(val url: String, val key: ByteArray?, val quality: String, val backupUrl: String = "")
 class SearchSessionExpiredException: IOException("搜索结果已过期，请从第 1 页重新搜索")
 
 /**
@@ -396,7 +397,9 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      * window of episodes - so the addresses that come back are worth keeping. A person who
      * watches three episodes in a row then pays for one registration, not three.
      */
-    private val addressCache=LinkedHashMap<String,CachedAddress>()
+    private val addressCache=object: LinkedHashMap<String,CachedAddress>(32,0.75f,true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String,CachedAddress>?) = size > ADDRESS_CACHE_MAX
+    }
     /**
      * 地址缓存的锁。
      *
@@ -476,6 +479,9 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         }
         val identity=try { registerIdentity(now) }
         catch(e: Exception) {
+            // A cancelled prefetch must not poison the registration retry window for the foreground
+            // playback request that cancelled it.
+            if(isCancellation(e)) throw e
             registrationFailedAt=clock()
             // A refusal is not a network hiccup: it is the site saying it is not handing out
             // devices to this client right now, and the answer to that is to wait, not to ask
@@ -997,7 +1003,7 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
                 parseAppSearchPage(text, fallbackOffset = offset)?.let { return it }
                 sawEmptyOrRejected = true
             }
-            if (round == 0 && sawEmptyOrRejected && rotatePlaybackIdentity(clock())) continue
+            if (round == 0 && sawEmptyOrRejected && rotatePlaybackIdentity(clock(), identity)) continue
             break
         }
         return null
@@ -1357,9 +1363,34 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      * the whole run, which is the only way the registration limit stops being the thing that
      * breaks a long show.
      */
-    fun stream(seriesId: String, id: String, maxQuality: Int = 1080, window: List<String> = emptyList()): StreamInfo {
+    /**
+     * Drops any cached stream addresses for [id], without touching the shared device identity
+     * or its rotation cooldown. Called when playback hits an expired or broken CDN URL.
+     */
+    fun invalidateAddress(id: String) = synchronized(addressLock) {
+        addressCache.remove(id)
+        Unit
+    }
+    /**
+     * Returns the next lower quality ceiling for [id] that actually resolves to a different
+     * rendition than [excludeUrls], or null when the cached episode has no remaining alternative.
+     * Falls back to the static quality ladder when [id] is not in the address cache.
+     */
+    fun nextLowerQuality(id: String, currentQuality: Int, excludeUrls: Set<String> = emptySet()): Int? {
+        val cached=cachedRenditions(id)
+        if(cached!=null) {
+            val remaining=cached.filter { it.url !in excludeUrls }
+            if(remaining.isEmpty()) return null
+            val lower=remaining.map { it.height }.filter { it in 1 until currentQuality }.maxOrNull()
+            if(lower!=null) return lower
+            // Another rendition at the same height (e.g. AVC vs HEVC) is still worth trying.
+            return remaining.firstOrNull()?.height?.takeIf { it>0 }
+        }
+        return listOf(1080,720,540,480,360).firstOrNull { it<currentQuality }
+    }
+    fun stream(seriesId: String, id: String, maxQuality: Int = 1080, window: List<String> = emptyList(), excludeUrls: Set<String> = emptySet()): StreamInfo {
         require(seriesId.matches(Regex("[0-9]{1,30}")) && id.matches(Regex("[0-9]{1,30}")))
-        return try { streamDoors(seriesId,id,maxQuality,window) }
+        return try { streamDoors(seriesId,id,maxQuality,window,excludeUrls) }
         catch(e: Exception) {
             // The caller is the person waiting in front of the set, so a failure of the network
             // is named as what it is: the address could not be obtained, and the next thing that
@@ -1383,23 +1414,26 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      *
      * The doors themselves are described on [stream]; this is where the order is decided.
      */
-    private fun streamDoors(seriesId: String, id: String, maxQuality: Int, window: List<String>): StreamInfo {
+    private fun streamDoors(seriesId: String, id: String, maxQuality: Int, window: List<String>, excludeUrls: Set<String>): StreamInfo {
+        cachedAddress(id,maxQuality,excludeUrls)?.let { return it }
         // 2026-11-16 起站方换了取址协议：v5 的 POST 门是现在还在答的那条，先问它。
         var failure: Exception?=null
         // 一集最多用 [PLAYBACK_IDENTITY_ROUNDS] 个身份：两道门都空答才换号，
         // 而且换号有冷却（见 [rotatePlaybackIdentity]）—— 换号要花站方的发号配额，
         // 2026-11-20 实测换得太勤会把配额打爆（注册被拒 + 10 分钟退避）。
         for(round in 0 until PLAYBACK_IDENTITY_ROUNDS) {
-            try { return v5Stream(id,maxQuality) }
+            val identity=playbackIdentity()
+            try { return v5Stream(id,maxQuality,identity,excludeUrls) }
             catch(v5: Exception) {
                 if(v5 is CancelledException || fallbackCannotHelp(v5)) throw v5
-                try { return tabStream(id,maxQuality) }
+                try { return tabStream(id,maxQuality,identity,excludeUrls) }
                 catch(tab: Exception) {
                     if(tab is CancelledException) throw tab
                     tab.addSuppressed(v5); failure=tab
                     if(fallbackCannotHelp(tab)) throw tab
-                    // 这个身份两道门都空答：换一个身份再来一轮（冷却期内就不换）。
-                    if(round==0 && rotatePlaybackIdentity(clock())) continue
+                    // 这个身份两道门都空答：换一个身份再来一轮（冷却期内就不换，
+                    // 若其他线程已换好新身份则直接复用新身份）。
+                    if(round==0 && rotatePlaybackIdentity(clock(),identity)) continue
                     break
                 }
             }
@@ -1407,7 +1441,7 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         val problem=failure ?: EmptySignedAnswerException()
         // 它空答时站方没说原因，往后退回老门；老门也空答才轮到公开页（只有 10 秒试看）。
         if(fallbackCannotHelp(problem)) throw problem
-        try { return streamDoorsLegacy(seriesId,id,maxQuality,window) }
+        try { return streamDoorsLegacy(seriesId,id,maxQuality,window,excludeUrls) }
         catch(legacy: Exception) { legacy.addSuppressed(problem); throw legacy }
     }
 
@@ -1417,8 +1451,8 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      * 2026-11-10 起站方把 POST /novel/player/multi_video_model/v1/ 这一族关掉了（带签名的
      * 请求一律 HTTP 200 + 0 字节），所以这一串只剩公开页还有用 —— 但公开页只有 10 秒试看。
      */
-    private fun streamDoorsLegacy(seriesId: String, id: String, maxQuality: Int, window: List<String>): StreamInfo {
-        try { return registeredStream(id,maxQuality,window) }
+    private fun streamDoorsLegacy(seriesId: String, id: String, maxQuality: Int, window: List<String>, excludeUrls: Set<String>): StreamInfo {
+        try { return registeredStream(id,maxQuality,window,excludeUrls) }
         catch(registered: Exception) {
             // The signed door sits on the same host as the registered one, so when the first
             // attempt died of the network the second one dies of the same network - and the
@@ -1477,12 +1511,12 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      * 现在还在答的是 POST /novel/player/multi_video_model/player/v1 ——
      * body 是 gzip 过的 JSON，头里只带 x-khronos / x-helios / x-medusa 三个 v5 签名头。
      */
-    private fun v5Stream(id: String, maxQuality: Int): StreamInfo {
-        cachedAddress(id,maxQuality)?.let { return it }
-        val model=v5VideoModel(id) ?: throw EmptySignedAnswerException()
-        val stream=episodeStream(model,maxQuality)
-        rememberAddress(id,maxQuality,stream)
-        return stream
+    private fun v5Stream(id: String, maxQuality: Int, identity: PlaybackIdentity, excludeUrls: Set<String>): StreamInfo {
+        cachedAddress(id,maxQuality,excludeUrls)?.let { return it }
+        val model=v5VideoModel(id,identity) ?: throw EmptySignedAnswerException()
+        val renditions=episodeRenditions(model)
+        rememberAddress(id,renditions)
+        return selectStream(renditions,maxQuality,excludeUrls)
     }
     /**
      * v5 门问一集的播放模型：空答就换一个身份再问。
@@ -1493,17 +1527,9 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      * 整轮都空答就丢掉这个身份换一个新注册的，最多换 [PLAYBACK_TAB_MAX_IDENTITIES] 个身份。
      * 注册被拒仍然直接上抛（长退避），不被后面的空答盖成「空内容」。
      */
-    private fun v5VideoModel(id: String): JSONObject? {
+    private fun v5VideoModel(id: String, current: PlaybackIdentity): JSONObject? {
         var failure: Exception?=null
         var empty=false
-        // 身份跨集复用（2026-11-15 实测）；换号由整条链统一决定，见 [streamDoors]。
-        val current=try { playbackIdentity() }
-        catch(e: Exception) {
-            // 注册被拒是站点「现在不发设备给你」，再问只会把限流拉长 —— 长退避直接上抛，
-            // 不要让它被后面的空答盖成「空内容」。
-            if(e is RegistrationUnavailableException) throw e
-            throw e
-        }
         for(attempt in 0 until PLAYBACK_TAB_ATTEMPTS_PER_IDENTITY) {
             if(attempt>0) {
                 try { Thread.sleep(PLAYBACK_TAB_RETRY_GAP_MS) }
@@ -1511,7 +1537,10 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
             }
             val model=try { addressLookup { client -> V5Playback.model(client,current,id,clock()) } }
             catch(e: CancelledException) { throw e }
-            catch(e: Exception) { failure=e; continue }
+            catch(e: Exception) {
+                if(fallbackCannotHelp(e)) throw e
+                failure=e; continue
+            }
             if(model!=null) return model
             empty=true
         }
@@ -1519,12 +1548,12 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         throw EmptySignedAnswerException().also { e -> failure?.let { e.addSuppressed(it) } }
     }
 
-    private fun tabStream(id: String, maxQuality: Int): StreamInfo {
-        cachedAddress(id,maxQuality)?.let { return it }
-        val model=tabVideoModel(id) ?: throw EmptySignedAnswerException()
-        val stream=episodeStream(model,maxQuality)
-        rememberAddress(id,maxQuality,stream)
-        return stream
+    private fun tabStream(id: String, maxQuality: Int, identity: PlaybackIdentity, excludeUrls: Set<String>): StreamInfo {
+        cachedAddress(id,maxQuality,excludeUrls)?.let { return it }
+        val model=tabVideoModel(id,identity) ?: throw EmptySignedAnswerException()
+        val renditions=episodeRenditions(model)
+        rememberAddress(id,renditions)
+        return selectStream(renditions,maxQuality,excludeUrls)
     }
     /**
      * 播放模型：拿一个身份问这一集；这个身份整轮都空答，就换一个新身份再问。
@@ -1547,14 +1576,7 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      *
      * 注册被拒时 [RegistrationUnavailableException] 直接往外抛，不该被当成空答。
      */
-    private fun tabVideoModel(id: String): JSONObject? {
-        // 身份跨集复用（2026-11-15 实测）；换号由整条链统一决定，见 [streamDoors]。
-        val current=try { playbackIdentity() }
-        catch(e: Exception) {
-            // 注册被拒是站点「现在不发设备给你」，长退避直接上抛，不被空答盖住。
-            if(e is RegistrationUnavailableException) throw e
-            throw e
-        }
+    private fun tabVideoModel(id: String, current: PlaybackIdentity): JSONObject? {
         // 一个身份只问一轮：这一轮已经把两个域 × 三种形态都试过了
         // （站方发的号约一半是坏的，而且坏号永久坏 —— 同一个号再问一遍也是空答）。
         val model=tabVideoModelOnce(id,current)
@@ -1572,24 +1594,35 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         // 见它的 issue #81 / #82 / #83）。所以这里不再赌某一种形态能活：
         // **两种形态都发** —— 上游 0.16.10 的现行形态先发，我们自己 551 Argus 那一套后发
         //（后者是 11-20 03:37 还在答的那一形态）。
-        val ts=clock()/1000
-        val legacyQuery=tabQuery(id,identity,ts,clock())
+        var legacyTs=0L
+        var legacyQuery: String?=null
         // 三套形态挨个试：① v5 签名（现行，2026-11-23 实测答得出来）
         // ② 上游 0.16.10 的 v4 signPlayback 形态 ③ 我们自己那套 551 Argus 形态。
+        // 外层按形态、内层按 host：优先用现行 v5 形态扫完所有 host（省掉对首个空答域白打旧形态），
         // 后两套留着当兜底 —— 站方哪天换回去还能接住。
         val shapes=listOf<(String)->String>(
             { host -> addressLookup { client -> V5Playback.tabModel(client,identity,id,clock(),host) } },
             { host -> tabVideoModelText(host,id,identity) },
-            { host -> tabVideoModelLegacyText(host,legacyQuery,ts) },
+            { host ->
+                val q=legacyQuery ?: run {
+                    val now=clock(); legacyTs=now/1000
+                    tabQuery(id,identity,legacyTs,now).also { legacyQuery=it }
+                }
+                tabVideoModelLegacyText(host,q,legacyTs)
+            },
         )
         var failure: Exception?=null
         var answered=false
         // 分集门问哪几个 host 由协议档案说了算（站方换域时不用发版）。
-        for(host in PlaybackProfiles.active.v5.tabGate.hosts) {
-            for(shape in shapes) {
+        val hosts=PlaybackProfiles.active.v5.tabGate.hosts
+        for(shape in shapes) {
+            for(host in hosts) {
                 val text=try { shape(host) }
                 catch(e: CancelledException) { throw e }
-                catch(e: Exception) { if(failure==null) failure=e; continue }
+                catch(e: Exception) {
+                    if(fallbackCannotHelp(e)) throw e
+                    if(failure==null) failure=e; continue
+                }
                 answered=true
                 if(text.isBlank()) continue
                 val model=parseTabModel(text,id) ?: continue
@@ -1741,22 +1774,23 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      * The answer holds one entry per episode that was asked for, and the model it carries usually
      * has the renditions inline; only some answers point at a second address instead.
      */
-    private fun registeredStream(id: String, maxQuality: Int, window: List<String>): StreamInfo {
+    private fun registeredStream(id: String, maxQuality: Int, window: List<String>, excludeUrls: Set<String> = emptySet()): StreamInfo {
         // An address that was already fetched is an address that costs nothing.
-        cachedAddress(id,maxQuality)?.let { return it }
+        cachedAddress(id,maxQuality,excludeUrls)?.let { return it }
         // One signed request carries a whole window of episodes, and that is the whole point:
         // the registration - the thing the site limits - is spent once for the window instead
         // of once per episode.
         val ids=windowFor(id,window)
-        val batch=batchAddresses(ids,maxQuality)
-        batch.forEach { (key,value) -> rememberAddress(key,maxQuality,value) }
-        batch[id]?.let { return it }
+        val batch=batchAddresses(ids)
+        batch.forEach { (key,value) -> rememberAddress(key,value) }
+        batch[id]?.let { return selectStream(it,maxQuality,excludeUrls) }
         // The answer came back and this episode was not in it: the model it carries holds only
         // renditions the television cannot decode, and the site answers one episode asked on
         // its own with a different model. So it is asked on its own.
-        val single=batchAddresses(listOf(id),maxQuality)
-        single.forEach { (key,value) -> rememberAddress(key,maxQuality,value) }
-        return single[id] ?: throw AddressLookupException(false,IOException("没有取到这一集的播放地址"))
+        val single=batchAddresses(listOf(id))
+        single.forEach { (key,value) -> rememberAddress(key,value) }
+        return single[id]?.let { selectStream(it,maxQuality,excludeUrls) }
+            ?: throw AddressLookupException(false,IOException("没有取到这一集的播放地址"))
     }
     /**
      * The addresses of several episodes, asked in one signed request.
@@ -1764,14 +1798,14 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      * The endpoint takes a list of ids: measured 2026-11-05, fifteen of them come back with the
      * whole model for each, and twenty are refused with 「video_id list len over limit:20」.
      */
-    private fun batchAddresses(ids: List<String>, maxQuality: Int): Map<String, StreamInfo> {
+    private fun batchAddresses(ids: List<String>): Map<String, List<ResolvedRendition>> {
         val list=ids.joinToString(",") { "\"$it\"" }
         val body="""{"biz_param":{"detail_page_version":0,"device_level":$PLAYBACK_DEVICE_LEVEL,"disable_digg_stat":false,"need_all_video_definition":true,"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":1024},"mixed_video_id_map":{"1004":[$list]}}""".toByteArray()
         val answer=JSONObject(signedPlaybackWithIdentity(body))
         val code=if(answer.has("code")) answer.optInt("code",-1) else answer.optInt("Code",-1)
         if(code!=0) throw IOException("播放接口暂不可用")
         val data=answer.optJSONObject("data") ?: throw IOException("播放信息为空")
-        val out=LinkedHashMap<String,StreamInfo>()
+        val out=LinkedHashMap<String,List<ResolvedRendition>>()
         for(id in ids) {
             // The model hangs under the episode that was asked for; the older shape put it
             // straight under `data`.
@@ -1783,31 +1817,31 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
             }
             // One episode that cannot be decoded does not sink the other fourteen.
             if(model==null) continue
-            val stream=runCatching { episodeStream(model,maxQuality) }.getOrNull() ?: continue
-            out[id]=stream
+            val renditions=runCatching { episodeRenditions(model) }.getOrNull() ?: continue
+            out[id]=renditions
         }
         return out
     }
     /**
-     * The address of one episode, out of the model the answer carries.
+     * All television-playable renditions of one episode, out of the model the answer carries.
      *
      * A model whose renditions are all ByteVC2 holds nothing the television can decode - the
      * site hands those out when a whole window is asked for at once, while the same episode
      * asked on its own comes back with ByteVC1. The second address the model points at is the
      * way out, so it is asked for whenever the model itself has nothing to play.
      */
-    private fun episodeStream(model: JSONObject, maxQuality: Int): StreamInfo {
-        if(playableRenditions(model).isNotEmpty()) return pickStream(model,maxQuality)
+    private fun episodeRenditions(model: JSONObject): List<ResolvedRendition> {
+        if(playableRenditions(model).isNotEmpty()) return parseRenditions(model)
         val fallback=fallbackApi(model)
         if(!fallback.startsWith("https://")) throw IOException("没有电视可播放的清晰度，请稍后再试或选择其他剧集")
         val info=fallbackInfo(fallback)
-        if(playableRenditions(info).isNotEmpty()) return pickStream(info,maxQuality)
+        if(playableRenditions(info).isNotEmpty()) return parseRenditions(info)
         // 全档都是 ByteVC2：这一集的内联模型和它的备用地址都只给了电视解不了的编码。
         // 官方播放器这时会带着 codec_type 再要一次备用地址。2026-11-10 实测（漫剧
         // 《重生后我给emo修士当狗》第一集 7703473857562151961）：codec_type=3 才给 ByteVC1
         // （HEVC，电视能放），codec_type=0/1/2/4/5 以及不带这个参数都只给 ByteVC2。
         val compatible=fallbackInfo(fallbackWithCodec(fallback,"3"))
-        if(playableRenditions(compatible).isNotEmpty()) return pickStream(compatible,maxQuality)
+        if(playableRenditions(compatible).isNotEmpty()) return parseRenditions(compatible)
         // 还是只有 ByteVC2：备用地址自己带着站方的「vcube 改良」标记
         // （encode_user_tag=only_roi_vcube_improve_1）与它钉住的转码版本清单（force_fids），
         // 站方照着只给字节家的 ByteVC2，电视解不了。
@@ -1822,8 +1856,8 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         // 去掉之后地址照样有效 —— 去掉 encode_user_tag 单独那一档实测长度从 16.7K 降到
         // 10.5K，正是从「五个 ByteVC2 档位」换成「四个 ByteVC1 档位」。
         val plain=fallbackInfo(fallbackWithoutVcubeTags(fallback))
-        // 到这里还是不行的话，就是真的没有电视能播的清晰度了（pickStream 会抛异常）。
-        return pickStream(plain,maxQuality)
+        // 到这里还是不行的话，就是真的没有电视能播的清晰度了（parseRenditions 会抛异常）。
+        return parseRenditions(plain)
     }
     /**
      * 去掉备用地址上站方的「只给 ByteVC2」标记。
@@ -1841,7 +1875,7 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      * 备用地址（fallback_api）回来的播放信息。
      */
     private fun fallbackInfo(fallback: String): JSONObject {
-        val outer=JSONObject(text(fallback,client=addressHttp))
+        val outer=JSONObject(addressLookup { client -> text(fallback,client=client) })
         return outer.optJSONObject("video_info")?.optJSONObject("data") ?: throw IOException("没有播放资源")
     }
     /**
@@ -1869,18 +1903,31 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         val from=index.coerceAtMost(last)
         return window.subList(from,minOf(window.size,from+PLAYBACK_BATCH_SIZE)).toList()
     }
-    private fun addressKey(id: String, maxQuality: Int): String = "$id:$maxQuality"
-    /** The address that was already fetched for an episode, if it is still worth having. */
-    private fun cachedAddress(id: String, maxQuality: Int): StreamInfo? = synchronized(addressLock) {
-        val key=addressKey(id,maxQuality)
-        val entry=addressCache[key] ?: return@synchronized null
-        if(clock()-entry.at>ADDRESS_CACHE_TTL_MS) { addressCache.remove(key); return@synchronized null }
-        entry.stream
+    private fun urlExpiresAtMs(url: String): Long? {
+        val m=Regex("(?:[?&])(?:x-expires|expires|expire)=(\\d{9,13})(?:&|$)",RegexOption.IGNORE_CASE).find(url) ?: return null
+        val raw=m.groupValues[1].toLongOrNull() ?: return null
+        return if(raw<10_000_000_000L) raw*1000L else raw
     }
-    /** Keeps an address, so that the episodes around it do not have to be asked for again. */
-    private fun rememberAddress(id: String, maxQuality: Int, stream: StreamInfo) = synchronized(addressLock) {
-        if(addressCache.size>=ADDRESS_CACHE_MAX) addressCache.remove(addressCache.keys.first())
-        addressCache[addressKey(id,maxQuality)]=CachedAddress(stream,clock())
+    private fun cachedRenditions(id: String): List<ResolvedRendition>? = synchronized(addressLock) {
+        val entry=addressCache[id] ?: return@synchronized null
+        val now=clock()
+        if(now<entry.at || now>entry.expiresAt) { addressCache.remove(id); return@synchronized null }
+        entry.renditions
+    }
+    /** The address that was already fetched for an episode, if it is still worth having. */
+    private fun cachedAddress(id: String, maxQuality: Int, excludeUrls: Set<String> = emptySet()): StreamInfo? =
+        cachedRenditions(id)?.let { selectStream(it,maxQuality,excludeUrls) }
+    /** Keeps all renditions of an episode so quality switches and downgrades cost zero network calls. */
+    private fun rememberAddress(id: String, renditions: List<ResolvedRendition>) = synchronized(addressLock) {
+        if(renditions.isEmpty()) return@synchronized
+        val now=clock()
+        val maxDeadline=now+ADDRESS_CACHE_TTL_MS
+        // Only tighten the deadline when a URL carries a plausible wall-clock expiry in the near
+        // future; a skewed device clock (seen on real devices) falls back to the 2-hour TTL.
+        val urlDeadline=renditions.mapNotNull { urlExpiresAtMs(it.url) }.minOrNull()
+            ?.let { it-ADDRESS_EXPIRY_MARGIN_MS }
+            ?.takeIf { it in (now+ADDRESS_EXPIRY_MARGIN_MS)..maxDeadline }
+        addressCache[id]=CachedAddress(renditions,now,urlDeadline ?: maxDeadline)
     }
     /**
      * The playback answer, asked with the identity this device already has.
@@ -1900,13 +1947,19 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         var refusal: Exception?=null
         for(attempt in 0..1) {
             val identity=try { playbackIdentity() }
-            catch(e: Exception) { refusal=e; continue }
+            catch(e: Exception) {
+                if(isCancellation(e) || isRegistrationUnavailable(e)) throw e
+                refusal=e; continue
+            }
             val text=try { signedPlaybackAnswer(identity,body) }
-            catch(e: Exception) { refusal=e; "" }
+            catch(e: Exception) {
+                if(isCancellation(e)) throw e
+                refusal=e; ""
+            }
             if(text.isNotBlank()) return text
             // 空答：这个号多半是坏的（站方发的号约一半坏，且坏号永久坏），换一个新的再试 ——
             // 但丢号要花站方的发号配额，所以走换号冷却（见 [rotatePlaybackIdentity]）。
-            rotatePlaybackIdentity(clock())
+            rotatePlaybackIdentity(clock(),identity)
         }
         throw refusal ?: EmptySignedAnswerException()
     }
@@ -1917,13 +1970,15 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
     /**
      * 换一个身份再来一轮，但换号有冷却。
      *
-     * 返回 true 表示这个身份已经换掉了（下一个请求会重新注册），false 表示还在冷却里。
+     * 返回 true 表示这个身份已经换掉了（或别的线程已经换好新身份，可直接重试），false 表示还在冷却里。
      *
      * 换号要花站方的发号配额：2026-11-20 实测原先一集最多换八个号，一次检测就把配额
      * 打爆，后半程的集数直接「注册被拒」+ 10 分钟退避。所以这里按上游 0.16.10 的量级，
      * 两次换号之间至少隔 [PLAYBACK_IDENTITY_ROTATE_COOLDOWN_MS]。
      */
-    private fun rotatePlaybackIdentity(now: Long): Boolean = synchronized(identityLock) {
+    private fun rotatePlaybackIdentity(now: Long, expected: PlaybackIdentity? = null): Boolean = synchronized(identityLock) {
+        val current=registeredIdentity
+        if(expected!=null && current!=null && current!=expected) return@synchronized true
         if(now-playbackIdentityRotatedAt<PLAYBACK_IDENTITY_ROTATE_COOLDOWN_MS) return@synchronized false
         playbackIdentityRotatedAt=now
         dropPlaybackIdentity()
@@ -2038,28 +2093,62 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
             else -> labelHeight
         }
     }
-    private fun pickStream(info: JSONObject, maxQuality: Int): StreamInfo {
-        val seed=info.str("key_seed")
-        val rows=playableRenditions(info).mapNotNull { (key,item) ->
-            val meta=item.optJSONObject("video_meta")
-            val url=item.str("main_url").ifEmpty { item.str("backup_url") }
-            if(url.isEmpty()) return@mapNotNull null
-            Rendition(url,renditionHeight(key,item,meta),item)
-        }.sortedByDescending { it.height }
-        val selected=rows.firstOrNull { it.height<=maxQuality } ?: rows.lastOrNull()
-            ?: throw IOException("没有电视可播放的清晰度，请稍后再试或选择其他剧集")
-        var url=cleanUrl(selected.url)
-        if(seed.isNotEmpty()) url=MediaCrypto.decryptUrl(url,decode64(seed))
-        if(!url.startsWith("https://") && !url.startsWith("http://")) throw IOException("播放地址无效")
-        val spade=selected.item.str("spade_a").ifEmpty { selected.item.optJSONObject("encrypt_info")?.str("spade_a").orEmpty() }
-        val key=spade.takeIf { it.isNotEmpty() }?.let { runCatching { MediaCrypto.deriveKey(it) }.getOrNull() }
-        val quality=if(selected.height>0) "${selected.height}P"+(if(selected.height>maxQuality) "（兼容资源）" else "") else "自动"
-        return StreamInfo(url,key,quality)
+    private fun decodeStreamUrl(raw: String, seedBytes: ByteArray?): String {
+        if(raw.isEmpty()) return ""
+        var url=cleanUrl(raw)
+        if(seedBytes!=null) url=MediaCrypto.decryptUrl(url,seedBytes)
+        return if(url.startsWith("https://") || url.startsWith("http://")) url else ""
     }
-    /** One rendition of a model: where it is, how big it is, and what the entry said about it. */
-    private class Rendition(val url: String, val height: Int, val item: JSONObject)
-    /** One cached address: the stream, and the moment it was fetched. */
-    private class CachedAddress(val stream: StreamInfo, val at: Long)
+    private fun parseRenditions(info: JSONObject): List<ResolvedRendition> {
+        val seed=info.str("key_seed")
+        val seedBytes=seed.takeIf { it.isNotEmpty() }?.let { decode64(it) }
+        val playable=playableRenditions(info)
+        if(playable.isEmpty()) throw IOException("没有电视可播放的清晰度，请稍后再试或选择其他剧集")
+        val rows=mutableListOf<ResolvedRendition>()
+        var sawBadUrl=false
+        for((key,item) in playable) {
+            val meta=item.optJSONObject("video_meta")
+            val rawMain=item.str("main_url")
+            val rawBackup=item.str("backup_url")
+            val primaryRaw=rawMain.ifEmpty { rawBackup }
+            if(primaryRaw.isEmpty()) continue
+            val primary=runCatching { decodeStreamUrl(primaryRaw,seedBytes) }.getOrDefault("")
+            if(primary.isEmpty()) { sawBadUrl=true; continue }
+            val secondary=if(rawMain.isNotEmpty() && rawBackup.isNotEmpty()) {
+                runCatching { decodeStreamUrl(rawBackup,seedBytes) }.getOrDefault("").takeIf { it.isNotEmpty() && it!=primary } ?: ""
+            } else ""
+            val height=renditionHeight(key,item,meta)
+            val definition=item.str("definition").ifEmpty { meta?.str("definition").orEmpty() }
+            val labelHeight=qualityNumber(definition.ifEmpty {
+                item.str("quality_desc").ifEmpty { item.str("height").ifEmpty {
+                    item.str("vheight").ifEmpty { meta?.str("vheight").orEmpty() }.ifEmpty { item.str("quality").ifEmpty { key } } } } })
+            val exactLabel=labelHeight==0 || height>=labelHeight
+            val codec=item.str("codec_type").ifEmpty { meta?.str("codec_type").orEmpty() }.lowercase()
+            val spade=item.str("spade_a").ifEmpty { item.optJSONObject("encrypt_info")?.str("spade_a").orEmpty() }
+            val contentKey=spade.takeIf { it.isNotEmpty() }?.let { runCatching { MediaCrypto.deriveKey(it) }.getOrNull() }
+            rows+=ResolvedRendition(primary,secondary,contentKey,height,exactLabel,codec)
+        }
+        if(rows.isEmpty()) throw IOException(if(sawBadUrl) "播放地址无效" else "没有电视可播放的清晰度，请稍后再试或选择其他剧集")
+        // Deterministic ordering: highest true short-edge first; on ties, non-inflated labels first.
+        return rows.sortedWith(compareByDescending<ResolvedRendition> { it.height }.thenByDescending { it.exactLabel })
+    }
+    private fun selectStream(renditions: List<ResolvedRendition>, maxQuality: Int, excludeUrls: Set<String> = emptySet()): StreamInfo {
+        val pool=if(excludeUrls.isNotEmpty()) renditions.filter { it.url !in excludeUrls }.ifEmpty { renditions } else renditions
+        // When downgrading after a decoder failure, prefer AVC/H.264 over HEVC on equal height.
+        val ordered=if(excludeUrls.isNotEmpty()) {
+            pool.sortedWith(compareByDescending<ResolvedRendition> { it.height }
+                .thenByDescending { it.codec in setOf("h264","avc","avc1") }
+                .thenByDescending { it.exactLabel })
+        } else pool
+        val selected=ordered.firstOrNull { it.height<=maxQuality } ?: ordered.lastOrNull()
+            ?: throw IOException("没有电视可播放的清晰度，请稍后再试或选择其他剧集")
+        val quality=if(selected.height>0) "${selected.height}P"+(if(selected.height>maxQuality) "（兼容资源）" else "") else "自动"
+        return StreamInfo(selected.url,selected.key,quality,selected.backupUrl)
+    }
+    /** One resolved rendition of a model: primary/backup URL, content key, true short-edge height and codec. */
+    private class ResolvedRendition(val url: String, val backupUrl: String, val key: ByteArray?, val height: Int, val exactLabel: Boolean, val codec: String)
+    /** All cached renditions of one episode, plus fetch and expiry timestamps. */
+    private class CachedAddress(val renditions: List<ResolvedRendition>, val at: Long, val expiresAt: Long)
     private fun signedStream(id: String, maxQuality: Int): StreamInfo {
         val payload="""{"biz_param":{"detail_page_version":0,"device_level":$PLAYBACK_DEVICE_LEVEL,"disable_digg_stat":false,"need_all_video_definition":true,"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":1024},"video_id":"$id"}""".toByteArray()
         // A fresh identity per signed attempt: the previously hardcoded pair is shared by every
@@ -2323,6 +2412,8 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         const val PLAYBACK_DEVICE_LEVEL = 1
         /** How long an address stays usable. */
         const val ADDRESS_CACHE_TTL_MS = 2*60*60*1000L
+        /** Safety margin subtracted from a CDN URL's embedded expiry timestamp. */
+        const val ADDRESS_EXPIRY_MARGIN_MS = 60_000L
         /** How many addresses are kept at once. */
         const val ADDRESS_CACHE_MAX = 120
         /**
@@ -2414,6 +2505,8 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
             .connectTimeout(CONNECT_TIMEOUT_S,TimeUnit.SECONDS)
             .readTimeout(READ_TIMEOUT_S,TimeUnit.SECONDS)
             .callTimeout(CALL_TIMEOUT_S,TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(16,5,TimeUnit.MINUTES))
+            .pingInterval(30,TimeUnit.SECONDS)
             // The address order decides which path the box takes: IPv4 first, IPv6 still there.
             .dns(PreferIpv4Dns())
             .build()

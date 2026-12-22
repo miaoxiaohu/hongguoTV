@@ -4,10 +4,16 @@ package com.hongguotv.core
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.EOFException
 import java.io.IOException
 import java.net.ConnectException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import javax.net.ssl.SSLHandshakeException
+import okhttp3.internal.http2.ConnectionShutdownException
+import okhttp3.internal.http2.ErrorCode
+import okhttp3.internal.http2.StreamResetException
 
 /**
  * The distinction the fallback and the retry both stand on: did the request reach a server, and
@@ -53,5 +59,19 @@ class NetworkFailureTest {
         assertTrue(fallbackCannotHelp(CancelledException()))
         // The signed endpoint answered; the public page is still worth a try.
         assertFalse(fallbackCannotHelp(IOException("播放接口暂不可用")))
+    }
+
+    @Test fun `transport resets eof ssl and http2 stream resets are network failures`() {
+        assertTrue(isNetworkFailure(SocketException("Connection reset")))
+        assertTrue(isNetworkFailure(EOFException("unexpected end of stream")))
+        assertTrue(isNetworkFailure(SSLHandshakeException("handshake aborted")))
+        assertTrue(isNetworkFailure(StreamResetException(ErrorCode.CANCEL)))
+        assertTrue(isNetworkFailure(ConnectionShutdownException()))
+        // HTTP 502/503 status errors remain non-network errors per AGENTS.md.
+        assertFalse(isNetworkFailure(HttpStatusException(502)))
+        // Cancelled socket closure must still be classified as cancellation, not network failure.
+        val cancelledSocket=SocketException("Socket closed").apply { initCause(CancelledException()) }
+        assertTrue(isCancellation(cancelledSocket))
+        assertFalse(isNetworkFailure(cancelledSocket))
     }
 }

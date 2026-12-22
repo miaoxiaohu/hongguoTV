@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.core
 
+import java.io.EOFException
 import java.io.IOException
 import java.io.InterruptedIOException
-import java.net.ConnectException
-import java.net.NoRouteToHostException
-import java.net.PortUnreachableException
+import java.net.SocketException
 import java.net.UnknownHostException
+import javax.net.ssl.SSLException
+import okhttp3.internal.http2.ConnectionShutdownException
+import okhttp3.internal.http2.StreamResetException
 
 /**
- * True when the request never reached a server.
+ * True when the request never reached a server or the transport dropped before an answer arrived.
  *
  * Two failures look alike on the screen and are not alike at all: the site answered with
  * something this client cannot use, or the network never got there. Only the first one gets
@@ -21,6 +23,7 @@ import java.net.UnknownHostException
  * difference is exactly what made the retry feel endless.
  */
 fun isNetworkFailure(error: Throwable): Boolean {
+    if (isCancellation(error)) return false
     var cause: Throwable? = error
     var depth = 0
     while (cause != null && depth++ < 8) {
@@ -29,9 +32,13 @@ fun isNetworkFailure(error: Throwable): Boolean {
             // timeout is an InterruptedIOException as well.
             is InterruptedIOException -> return true
             is UnknownHostException -> return true
-            is ConnectException -> return true
-            is NoRouteToHostException -> return true
-            is PortUnreachableException -> return true
+            // Covers ConnectException, NoRouteToHostException, PortUnreachableException,
+            // and Connection reset / Broken pipe transport drops.
+            is SocketException -> return true
+            is EOFException -> return true
+            is SSLException -> return true
+            is StreamResetException -> return true
+            is ConnectionShutdownException -> return true
         }
         cause = cause.cause
     }

@@ -4,6 +4,16 @@
 
 电视「检查更新」弹窗里那句短说明，取自每份 `RELEASE_<版本>.md` 中 `<!-- notes -->` 与 `<!-- /notes -->` 之间的块，改文件别动标记。
 
+## 1.1.5 · 电视端播放链路稳定性与体验全面优化
+
+2026-12-22：全面优化电视端播放稳定性、起播速度与切集体验：新增 CDN 备用链无缝切换与分片瞬断自愈、失效地址自动清缓存刷新、全档位清晰度本地秒切与单档降清防空转、修复遥控器重连黑屏重播及多处取址并发竞态，并优化缓冲策略、片尾预取与 AES-CTR 解密热路径。
+[完整说明](RELEASE_1.1.5.md)
+
+- **`RemoteVideo.kt` / `ContentRepository.kt` / `MainActivity.kt`（CDN 容灾与过期地址刷新）**：保留并启用站方 `backup_url`；单分片遇瞬断/5xx/主链 403/410 自动切换备链或短重试；Media3 自定义 `LoadErrorHandlingPolicy` 跳过 401/403/404/410 约 6 秒无效原地重试，恢复与手动重试前按集失效 `addressCache`（不动共享注册身份与 30s 冷却）。
+- **`ContentRepository.kt` / `NetworkFailure.kt`（取址并发加固与全档位缓存）**：取消预加载注册不再污染 5s 注册退避窗口；`streamDoors` 同轮透传身份 + CAS 换号；补齐 `SocketException`/`EOFException`/`SSLException`/`StreamResetException` 并遇 `fallbackCannotHelp` 早停；`addressCache` 改为按集 LRU 存全档位清晰度，新增 `nextLowerQuality()` 杜绝单档降清空转。
+- **`MainActivity.kt` / `MediaCrypto.kt` / `PrefetchPolicy.kt`（防中断与低配提速）**：`onConfigurationChanged` 忽略非尺寸变更（如遥控器重连）；细分 Parsing/Decoding/AudioTrack 错误并修掉选集面板叠加与 `onPause` 倒计时停摆；`moov > 256 KiB` 头部去重、`decrypt()` 去 `BigInteger` 复用 `Cipher`、缓冲/回退缓冲/片尾预取与 OkHttp 连接池（16 + 30s ping）调优。
+- 单测与验证：新增 `PlaybackResilienceTest` 等回归用例；`:core:test`（475 项）、`:app:testDebugUnitTest`（60 项）、`:app:lintRelease`、`:app:assembleRelease` 全绿；探针 `real-drama` 8/8、`comic-drama` 8/8 全通过。
+
 ## 1.1.4 · 修复进剧详情页高频卡在「正在加载剧集」需手动重试的问题
 
 2026-12-16：修复进入剧集详情页时因官网高频返回 `byted_acrawler` 挑战页导致失败并残留在「正在加载剧集」需点重试的问题，增加官网挑战页自动清池重试与 App 目录接口详情回落。

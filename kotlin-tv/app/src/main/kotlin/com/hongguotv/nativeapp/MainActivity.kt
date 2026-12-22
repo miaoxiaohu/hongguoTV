@@ -2,6 +2,7 @@
 package com.hongguotv.nativeapp
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.AlertDialog
 import android.os.Bundle
 import android.os.Handler
@@ -21,6 +22,8 @@ import androidx.media3.common.*
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.ui.PlayerView
 import com.hongguotv.core.*
 import java.util.concurrent.Executors
@@ -183,12 +186,20 @@ class MainActivity: Activity() {
     private var requestedAutoplay=true
     private var retryAutoplay=true
     /**
-     * 下一次自动重试最早可以是什么时候。
+     * 下一次自动重试最早可以是什么时候（单调时钟截止点）。
      *
      * 设备注册失败之后不能马上再问 —— core 那边有一个窗口，窗口没过之前再问也是白问。
-     * 这个值就是那个窗口剩下的时间。
+     * 用绝对截止时间戳而不是相对时长，防止网络状态回调重调 scheduleRecovery 时把倒计时拉满。
      */
-    private var retryNotBeforeMs=0L
+    private var retryNotBeforeElapsedMs=0L
+    /** onPause 前是否正处于自动恢复倒计时，用于半透明弹窗返回后继续恢复而不卡死。 */
+    private var pausedDuringAutoRecovery=false
+    /** 上一次失败是否需要清除该集地址缓存再重试（如 CDN 403/410 过期或流资源变更）。 */
+    private var invalidateAddressOnRetry=false
+    /** 最近一次生效的窗口配置，用于忽略遥控器休眠重连等非尺寸变更引起的 onConfigurationChanged。 */
+    private var lastConfigWidthDp=0
+    private var lastConfigHeightDp=0
+    private var lastConfigOrientation=0
     private var foreground=false
     private lateinit var connectivity: ConnectivityManager
     private var networkRegistered=false
@@ -205,7 +216,7 @@ class MainActivity: Activity() {
             if(!networkAvailable()) scheduleRecovery()
             else if(recovery.consume()) {
                 android.util.Log.i("HongguoTV","Automatic playback recovery ${recovery.attempts}/3 at ${retryPosition}ms")
-                playEpisode(episodeIndex,retryPosition,retryAutoplay,recovering=true)
+                playEpisode(episodeIndex,retryPosition,retryAutoplay,recovering=true,invalidateCache=invalidateAddressOnRetry)
             }
         }
     }
@@ -334,6 +345,8 @@ class MainActivity: Activity() {
     private var episodeQualityCeiling: Int = 0
     private var episodeQualityCeilingIndex: Int = -1
     private var episodeAutoDowngrades: Int = 0
+    /** 当前集已发生解码失败的流 URL，降清时跳过，防止单档/缺档资源重复选回同一条坏流。 */
+    private val episodeFailedUrls=mutableSetOf<String>()
     private var lastSaved=0L
     private var quality=""
     private val tick=object: Runnable {
@@ -392,6 +405,9 @@ class MainActivity: Activity() {
     }
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        lastConfigWidthDp=resources.configuration.screenWidthDp
+        lastConfigHeightDp=resources.configuration.screenHeightDp
+        lastConfigOrientation=resources.configuration.orientation
         window.decorView.systemUiVisibility=View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
         library=Library(this); artwork=ArtworkLoader(this); tvTools=TvTools(this); root=FrameLayout(this).apply { setBackgroundColor(bg) }; setContentView(root)
         touchController=PlayerTouchController(this,
@@ -1570,7 +1586,7 @@ class MainActivity: Activity() {
         // 纵向列表：季度卡自己排成上下一条，焦点图再把这一串和上面的剧集网格接起来 ——
         // 网格最后一行往下落到第一张季度卡、第一张季度卡往上回到网格最后一行。
     }
-    private fun playEpisode(index: Int,position: Long=0,autoplay: Boolean=true,recovering: Boolean=false,chained: Boolean=false,autoDowngrade: Boolean=false) {
+    private fun playEpisode(index: Int,position: Long=0,autoplay: Boolean=true,recovering: Boolean=false,chained: Boolean=false,autoDowngrade: Boolean=false,invalidateCache: Boolean=false) {
         updater.interrupt()
         // 上一集的弹幕先撤下来 —— 换集到新地址取到之前，画面上不该还飘着旧集的弹幕。
         danmakuSession.stop(); danmakuOverlay?.setItems(emptyList())
@@ -1581,17 +1597,17 @@ class MainActivity: Activity() {
         library.setWatched(data.series.id,false)
         val selectedIndex=index.coerceIn(0,data.episodes.lastIndex)
         if((!recovering && !autoDowngrade) || selectedIndex!=episodeQualityCeilingIndex) {
-            episodeQualityCeiling=0; episodeQualityCeilingIndex=-1; episodeAutoDowngrades=0
+            episodeQualityCeiling=0; episodeQualityCeilingIndex=-1; episodeAutoDowngrades=0; episodeFailedUrls.clear()
         }
         val effectiveMaxQuality=if(episodeQualityCeilingIndex==selectedIndex && episodeQualityCeiling>0) minOf(library.maxQuality,episodeQualityCeiling) else library.maxQuality
         // 备好的那一集直接拿走：详情页备下的那一集，或者本集播着的时候备下的下一集。
         // 位置不为零也能用 —— 备好的流从头到尾都在，播放器要从哪里读，它就从哪里读。
         val preparedKey="${data.episodes[selectedIndex]}:$effectiveMaxQuality"
-        val prepared=if(!recovering && !autoDowngrade) (preparedPage.take(preparedKey) ?: preparedNext.take(preparedKey)) else null
+        val prepared=if(!recovering && !autoDowngrade && !invalidateCache) (preparedPage.take(preparedKey) ?: preparedNext.take(preparedKey)) else null
         // 备着的正是这一集、只是还没备完：把它已经问到的地址取走，别再从头问一遍。
         // 取地址是几波并发请求，那几百毫秒正是备集要替用户省掉的东西；那一兆留给播放器按
         // 自己的节奏拉 —— 两边同时拉同一集的开头，正是备集本想避免的那种抢带宽。
-        val adopted=if(prepared==null && !recovering && !autoDowngrade) adoptAddress("${data.series.id}:${data.episodes[selectedIndex]}:$effectiveMaxQuality") else null
+        val adopted=if(prepared==null && !recovering && !autoDowngrade && !invalidateCache) adoptAddress("${data.series.id}:${data.episodes[selectedIndex]}:$effectiveMaxQuality") else null
         if(adopted!=null) android.util.Log.i("HongguoTV","Episode address adopted episode=${selectedIndex+1}")
         val prefetched=prepared
         // 画面开始了，页面那份备集就停掉：它再拉那一兆是在跟画面抢带宽。
@@ -1609,7 +1625,7 @@ class MainActivity: Activity() {
         video=prefetched
         var firstReady=true; var firstFrame=true
         if(!recovering) recovery.reset()
-        retryNotBeforeMs=0
+        retryNotBeforeElapsedMs=0; pausedDuringAutoRecovery=false; invalidateAddressOnRetry=false
         autoRecovery=false; readySince=0; startPosition=position.coerceAtLeast(0); requestedAutoplay=autoplay
         // 换了一集就换一条原因：上一集为什么失败，不该跟着串到这一集。同一集的重试不算 ——
         // 那一集还是刚才失败的那一集，原因得留着，重试成功之前一直看得见。
@@ -1661,14 +1677,18 @@ class MainActivity: Activity() {
         controls.removeAllViews(); controls.visibility=View.GONE; transportPlay=null; sleepButton=null
         syncMediaSession()
         val requestedId=data.episodes[episodeIndex]; val maxQuality=effectiveMaxQuality; val ticket=generation
-        work({ prefetched ?: run {
-            // 取址带上一段剧集：一次注册换一整段地址，连着看时不会每集都去注册一次。
-            val info=adopted ?: repository.stream(data.series.id,requestedId,maxQuality,data.episodes)
-            RemoteVideo(repository.http,info).prepare()
-        }}, { remote ->
+        if(invalidateCache && !autoDowngrade) repository.invalidateAddress(requestedId)
+        val excludedUrls=if(autoDowngrade) episodeFailedUrls.toSet() else emptySet()
+        fun attachRemote(remote: RemoteVideo) {
             video=remote; quality=remote.info.quality
             val p=player ?: run {
-                val load=DefaultLoadControl.Builder().setBufferDurationsMs(15000,30000,1000,2000).setTargetBufferBytes(12*1024*1024).build()
+                val lowRam=(getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
+                val load=DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(15000,30000,1000,3000)
+                    .setTargetBufferBytes(if(lowRam) 12*1024*1024 else 24*1024*1024)
+                    .setPrioritizeTimeOverSizeThresholds(true)
+                    .setBackBuffer(if(lowRam) 5000 else 15000,true)
+                    .build()
                 val renderers=androidx.media3.exoplayer.DefaultRenderersFactory(this).setEnableDecoderFallback(true)
                 ExoPlayer.Builder(this,renderers).setLoadControl(load).build().also {
                     player=it; playerView?.player=it
@@ -1722,12 +1742,49 @@ class MainActivity: Activity() {
                 override fun onPlayerError(error: PlaybackException) { if(active()) playerFailure(error) }
             }
             playerListener=listener; p.addListener(listener)
-            val source=ProgressiveMediaSource.Factory { VideoDataSource(remote) }.createMediaSource(MediaItem.Builder().setMediaId(requestedId).setUri("hongguotv://episode/$requestedId").setMimeType(MimeTypes.VIDEO_MP4).build())
+            val source=ProgressiveMediaSource.Factory { VideoDataSource(remote) }
+                .setLoadErrorHandlingPolicy(playbackLoadErrorPolicy)
+                .createMediaSource(MediaItem.Builder().setMediaId(requestedId).setUri("hongguotv://episode/$requestedId").setMimeType(MimeTypes.VIDEO_MP4).build())
             p.setMediaSource(source); p.seekTo(position.coerceAtLeast(0)); p.prepare(); p.playWhenReady=foreground && requestedAutoplay && !pausedForLifecycle && episodePanel==null
             // 这一集的弹幕。切集时也走这里：session 一开始就会把上一集的弹幕撤掉。
             // 从当前进度开始问：续播时播放器已经在中间了，还从第 0 秒问起，弹幕会晚到几分钟。
             if(library.danmakuEnabled) danmakuSession.start(data.series.id,requestedId,0L,position.coerceAtLeast(0L))
-        }, { problem -> playerFailure(problem) })
+        }
+        if(prefetched!=null && foreground) {
+            cancelWork()
+            attachRemote(prefetched)
+        } else {
+            work({ prefetched ?: run {
+                // 取址带上一段剧集：一次注册换一整段地址，连着看时不会每集都去注册一次。
+                val info=adopted ?: repository.stream(data.series.id,requestedId,maxQuality,data.episodes,excludedUrls)
+                RemoteVideo(repository.http,info).prepare()
+            }}, ::attachRemote, { problem -> playerFailure(problem) })
+        }
+    }
+    /**
+     * Stops Media3 from spending ~6s retrying the same broken URL when the CDN already said the
+     * URL expired (401/403/404/410) or the underlying file changed, handing control straight back
+     * to [playerFailure] so the address cache can be refreshed immediately.
+     */
+    private val playbackLoadErrorPolicy=object: DefaultLoadErrorHandlingPolicy() {
+        override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+            val e=loadErrorInfo.exception
+            if(isCancellation(e) || hasCause(e) {
+                (it is StreamHttpStatusException && it.isAddressExpired) ||
+                    it is StreamResourceChangedException ||
+                    it is SampleClipException
+            }) return C.TIME_UNSET
+            return super.getRetryDelayMsFor(loadErrorInfo)
+        }
+    }
+    private fun hasCause(error: Throwable, predicate: (Throwable) -> Boolean): Boolean {
+        var cause: Throwable?=error
+        var depth=0
+        while(cause!=null && depth++<8) {
+            if(predicate(cause)) return true
+            cause=cause.cause
+        }
+        return false
     }
     private fun cancelPrefetch() {
         // 只停下一集那份：用户马上要看的那一集还在备着，按播放时还要用它。
@@ -1763,7 +1820,9 @@ class MainActivity: Activity() {
         // 才动手 —— 那点时间不够取签名地址加预热 1MB，下一集开始时往往还没准备好，于是每次
         // 自动连播都要先等一下。缓冲这条门槛对齐的是播放器自己的缓冲目标：预取那 1MB 走的是
         // 同一条上行，别在播放器自己还没填满缓冲的时候插队（见 PrefetchPolicy.BUFFER_AHEAD_MS）。
-        if(!PrefetchPolicy.shouldPrepare(now-readySince,p.bufferedPosition-p.currentPosition)) return
+        val duration=p.duration
+        val bufferedToEnd=duration>0L && p.bufferedPosition>=duration-1_500L
+        if(!PrefetchPolicy.shouldPrepare(now-readySince,p.bufferedPosition-p.currentPosition,bufferedToEnd)) return
         val id=data.episodes[episodeIndex+1]; val quality=library.maxQuality; val key="$id:$quality"
         if(preparedNext.isFresh(key) || nextPreparation.job?.isDone==false) return
         if(prefetchAttempts>=3 || (prefetchAttempts>0 && now-prefetchAttemptAt<15_000) || connectivity.isActiveNetworkMetered || !networkAvailable()) return
@@ -1837,20 +1896,33 @@ class MainActivity: Activity() {
         if(!networkAvailable()) { playbackText.text=withFailureReason("网络已断开，联网后自动续播 · 第 ${episodeIndex+1} 集 ${formatTime(retryPosition)}"); return }
         val delay=recovery.delayMillis ?: return
         // 有的时候不是网络不行，是设备注册还没到能再试的时候。早了也是白问，还白等一轮。
-        val wait=maxOf(delay,retryNotBeforeMs)
-        playbackText.text=withFailureReason("${if(retryAutoplay) "准备恢复播放" else "准备恢复暂停位置"} · ${wait/1000f} 秒后重试 ${recovery.attempts+1}/3 · ${formatTime(retryPosition)}")
+        val remainingGate=(retryNotBeforeElapsedMs-android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+        val wait=maxOf(delay,remainingGate)
+        val waitLabel=if(wait>=60_000L) { val s=(wait+500L)/1000L; "${s/60} 分 ${s%60} 秒" } else "${wait/1000f} 秒"
+        playbackText.text=withFailureReason("${if(retryAutoplay) "准备恢复播放" else "准备恢复暂停位置"} · ${waitLabel}后重试 ${recovery.attempts+1}/3 · ${formatTime(retryPosition)}")
         retryPending=true; main.postDelayed(retryRunnable,wait)
     }
     private fun playerFailure(problem: Throwable) {
         retryPosition=currentPosition().coerceAtLeast(0); retryAutoplay=requestedAutoplay && !sleepStopped
         saveProgress(); cancelRecovery(); cancelPrefetch()
-        playError=true; player?.pause(); progressBar.visibility=View.GONE; hud.visibility=View.VISIBLE; controls.removeAllViews(); controls.visibility=View.VISIBLE; panel=true
-        val decoding=problem is PlaybackException && problem.errorCode in 3000..4999
+        playError=true; player?.pause()
+        episodePanel?.dismiss(); episodePanel=null
+        progressBar.visibility=View.GONE; hud.visibility=View.VISIBLE; controls.removeAllViews(); controls.visibility=View.VISIBLE; panel=true
+        val decoding=problem is PlaybackException && (
+            problem.errorCode in 4000..4999 ||
+            problem.errorCode==PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+            problem.errorCode==PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED
+        )
+        val failedUrl=video?.info?.url.orEmpty()
+        if(decoding && failedUrl.isNotEmpty()) episodeFailedUrls+=failedUrl
+        val currentEpisodeId=detail?.episodes?.getOrNull(episodeIndex)
         val parsedQuality=Regex("(\\d+)").find(quality)?.groupValues?.get(1)?.toIntOrNull()
         val trackShortEdge=player?.videoFormat?.let { fmt -> if(fmt.width>0 && fmt.height>0) minOf(fmt.width,fmt.height) else null }
         val currentCeiling=if(episodeQualityCeilingIndex==episodeIndex && episodeQualityCeiling>0) minOf(library.maxQuality,episodeQualityCeiling) else library.maxQuality
         val currentQuality=listOfNotNull(parsedQuality,trackShortEdge,currentCeiling.takeIf { it>0 }).minOrNull() ?: 0
-        val nextCeiling=listOf(1080,720,540,480,360).firstOrNull { it<currentQuality }
+        val nextCeiling=if(currentEpisodeId!=null) {
+            repository.nextLowerQuality(currentEpisodeId,currentQuality,episodeFailedUrls)
+        } else listOf(1080,720,540,480,360).firstOrNull { it<currentQuality }
         // 分集解码失败自动降清续播（#213）：仅对当前集临时降一档并重建播放器/解码器，不修改全局默认清晰度。
         if(decoding && episodeAutoDowngrades<2 && nextCeiling!=null) {
             episodeQualityCeiling=nextCeiling
@@ -1862,7 +1934,13 @@ class MainActivity: Activity() {
             playEpisode(episodeIndex,retryPosition,retryAutoplay,recovering=true,autoDowngrade=true)
             return
         }
-        val retryable=if(problem is PlaybackException) problem.errorCode in 2000..2999 || problem.errorCode==PlaybackException.ERROR_CODE_TIMEOUT else problem is java.io.IOException
+        val retryable=if(problem is PlaybackException) {
+            problem.errorCode in 2000..2999 ||
+            problem.errorCode==PlaybackException.ERROR_CODE_TIMEOUT ||
+            problem.errorCode==PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+            problem.errorCode==PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
+            problem.errorCode in 5000..5999
+        } else problem is java.io.IOException
         // 「播放失败」和「网络断了」是两回事：前者要换清晰度或换剧，后者等一会儿就好。
         // 说错了，用户就会去按「尝试降清」——那一下跟网络一点关系都没有。
         val offline=isNetworkFailure(problem)
@@ -1870,6 +1948,16 @@ class MainActivity: Activity() {
         val sample=problem as? SampleClipException
         val registration=problem as? RegistrationUnavailableException
         val lookup=problem as? AddressLookupException
+        // 非纯断网导致的流读取/解析错误（如 CDN 403/410 过期、资源变更、脏块）自动恢复时先清地址缓存重拉。
+        invalidateAddressOnRetry=!offline && (
+            sample!=null ||
+            hasCause(problem) { it is StreamHttpStatusException || it is StreamResourceChangedException } ||
+            (problem is PlaybackException && (
+                problem.errorCode in 2000..2999 ||
+                problem.errorCode==PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+                problem.errorCode==PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED
+            ))
+        )
         // 原因先记下来：接下来 scheduleRecovery 会往同一行文字里写倒计时，那句倒计时不该
         // 把原因顶掉 —— 顶掉的话，用户永远不知道自己为什么没得看。
         playbackFailureReason=when {
@@ -1883,14 +1971,16 @@ class MainActivity: Activity() {
         playbackFailureEpisode=episodeIndex
         playbackText.text=playbackFailureReason
         // 注册不是马上就能再试的：它有它自己的窗口，早了也是白问。窗口有多长由 core 说了算。
-        retryNotBeforeMs=registration?.retryAfterMs ?: 0L
+        retryNotBeforeElapsedMs=registration?.retryAfterMs?.takeIf { it>0L }?.let { android.os.SystemClock.elapsedRealtime()+it } ?: 0L
         val actions=row(); controls.addView(actions)
-        addButton(actions,"立即重试") { playEpisode(episodeIndex,retryPosition,retryAutoplay) }.requestFocus()
-        // 地址没拿到的时候，换清晰度没有意义 —— 那是另一个问题，别把用户引过去；已是最低档时也不再显示降清按钮。
+        addButton(actions,"立即重试") { playEpisode(episodeIndex,retryPosition,retryAutoplay,invalidateCache=true) }.requestFocus()
+        // 地址没拿到的时候，换清晰度没有意义 —— 那是另一个问题，别把用户引过去；已是最低档或无其他可播档位时也不再显示降清按钮。
         if(sample==null && registration==null && lookup==null && nextCeiling!=null) {
             addButton(actions,"尝试 ${nextCeiling}P") {
+                if(failedUrl.isNotEmpty()) episodeFailedUrls+=failedUrl
                 episodeQualityCeiling=nextCeiling
                 episodeQualityCeilingIndex=episodeIndex
+                episodeAutoDowngrades=0
                 playEpisode(episodeIndex,retryPosition,retryAutoplay,autoDowngrade=true)
             }
         }
@@ -2151,11 +2241,11 @@ class MainActivity: Activity() {
             },
             {
                 episodePanel=null
-                if(resumeOnClose && foreground && generation==ticket && screen=="player") {
+                if(resumeOnClose && foreground && generation==ticket && screen=="player" && !playError) {
                     if(requestedAutoplay && !sleepStopped && !pausedForLifecycle) player?.play()
                     if(anchor.isAttachedToWindow) anchor.requestFocus()
                     if(overlayWasVisible) showHud() else hidePlaybackOverlay()
-                } else if(foreground && generation==ticket && screen=="player") {
+                } else if(foreground && generation==ticket && screen=="player" && !playError) {
                     // 换了集数：showPanel 留下的控制条是上一集的快照，必须丢掉再重建，否则
                     // 「上一集/下一集」的可用状态和播放/暂停文字都停在旧集数上。
                     hidePanel(); showPanel()
@@ -2263,7 +2353,15 @@ class MainActivity: Activity() {
     }
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
-        if(!library.isLoaded) return
+        val layoutChanged=newConfig.screenWidthDp!=lastConfigWidthDp ||
+            newConfig.screenHeightDp!=lastConfigHeightDp ||
+            newConfig.orientation!=lastConfigOrientation
+        lastConfigWidthDp=newConfig.screenWidthDp
+        lastConfigHeightDp=newConfig.screenHeightDp
+        lastConfigOrientation=newConfig.orientation
+        // Ignore peripheral changes (e.g. Bluetooth remote reconnect, keyboard/navigation toggles)
+        // that do not alter window geometry, so playback is never unnecessarily torn down.
+        if(!layoutChanged || !library.isLoaded) return
         when(screen) {
             "player" -> if(foreground) { val position=currentPosition(); val autoplay=player?.playWhenReady==true && !pausedForLifecycle; playEpisode(episodeIndex,position,autoplay) }
             "detail" -> if(detail!=null) showDetail(false)
@@ -2283,6 +2381,7 @@ class MainActivity: Activity() {
                 if(initialCatalogPending) showCatalog(load=true)
                 else if(restoreStoppedPage) {
                     restoreStoppedPage=false
+                    pausedDuringAutoRecovery=false
                     when(screen) {
                         "player" -> playEpisode(episodeIndex,startPosition,autoplay=false)
                         "detail" -> if(detail!=null) showDetail(false) else pendingDetail?.let { openDetail(it,directPlayback,autoplay=false) } ?: showCatalog()
@@ -2290,6 +2389,9 @@ class MainActivity: Activity() {
                     }
                 } else {
                     val waiting=deferredWork; deferredWork=null; waiting?.apply?.invoke()
+                    if(screen=="player" && playError && pausedDuringAutoRecovery && !sleepStopped) {
+                        pausedDuringAutoRecovery=false; autoRecovery=true; scheduleRecovery()
+                    } else pausedDuringAutoRecovery=false
                 }
             }
             if(screen=="catalog") favoriteMonitor.check()
@@ -2301,6 +2403,7 @@ class MainActivity: Activity() {
     }
     override fun onPause() {
         updater.pause()
+        pausedDuringAutoRecovery=screen=="player" && playError && autoRecovery && !sleepStopped
         foreground=false; main.removeCallbacks(tick); cancelRecovery(); cancelPrefetch(); cancelPagePrefetch(); mediaSession.deactivate()
         sleepTimer.cancel(); favoriteMonitor.stop(); detailAutoplay=false; requestedAutoplay=false; pausedForLifecycle=true
         danmakuOverlay?.stop(); player?.pause(); saveProgress(); library.flush(); super.onPause()
@@ -2308,6 +2411,7 @@ class MainActivity: Activity() {
     override fun onStop() {
         // 只收弹窗，别关手机输入的会话：用户正拿着手机在浏览器里打字，
         // 会话一关，手机一点「发送到电视」就是「连接被拒绝」。
+        pausedDuringAutoRecovery=false
         restoreStoppedPage=true; generation++; cancelWork(); tvTools.background(); dismissTransientDialogs()
         if(screen=="player") { startPosition=currentPosition(); saveProgress(); releasePlayer() }
         artwork.cancelPage(clearMemory=true); library.flush(); super.onStop()

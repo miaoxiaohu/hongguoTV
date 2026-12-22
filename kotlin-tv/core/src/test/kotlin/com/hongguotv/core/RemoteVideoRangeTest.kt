@@ -95,4 +95,103 @@ class RemoteVideoRangeTest {
             remote.close()
         }
     }
+
+    @Test fun `transient 502 on a chunk retries and completes without tearing down playback`() {
+        val data=video(1024*1024)
+        val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
+        val hits=java.util.concurrent.atomic.AtomicInteger(0)
+        server.createContext("/video") { exchange ->
+            val n=hits.incrementAndGet()
+            if(n==2) {
+                exchange.sendResponseHeaders(502,-1)
+                exchange.close()
+                return@createContext
+            }
+            val range=exchange.requestHeaders.getFirst("Range")
+            val (start,requested)=range.removePrefix("bytes=").split('-').map(String::toInt)
+            val end=minOf(requested,data.lastIndex)
+            val bytes=data.copyOfRange(start,end+1)
+            exchange.responseHeaders.add("Content-Range","bytes $start-$end/${data.size}")
+            exchange.sendResponseHeaders(206,bytes.size.toLong()); exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        val client=OkHttpClient()
+        try {
+            val url="http://127.0.0.1:${server.address.port}/video"
+            val remote=RemoteVideo(client,StreamInfo(url,null,"1080P")).prepare()
+            // Read past 256 KiB prefix: 2nd request gets 502, automatic chunk retry succeeds on 3rd.
+            val chunk=remote.read(256*1024L,64*1024)
+            assertArrayEquals(data.copyOfRange(256*1024,320*1024),chunk)
+            assertEquals(3,hits.get())
+            remote.close()
+        } finally { server.stop(0); client.connectionPool.evictAll(); client.dispatcher.executorService.shutdownNow() }
+    }
+
+    @Test fun `expired or failing primary CDN fails over to backupUrl seamlessly`() {
+        val data=video(1024*1024)
+        val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
+        val primaryHits=java.util.concurrent.atomic.AtomicInteger(0)
+        val backupHits=java.util.concurrent.atomic.AtomicInteger(0)
+        fun serveRange(exchange: com.sun.net.httpserver.HttpExchange) {
+            val range=exchange.requestHeaders.getFirst("Range")
+            val (start,requested)=range.removePrefix("bytes=").split('-').map(String::toInt)
+            val end=minOf(requested,data.lastIndex)
+            val bytes=data.copyOfRange(start,end+1)
+            exchange.responseHeaders.add("Content-Range","bytes $start-$end/${data.size}")
+            exchange.sendResponseHeaders(206,bytes.size.toLong()); exchange.responseBody.use { it.write(bytes) }
+        }
+        server.createContext("/primary") { exchange ->
+            if(primaryHits.incrementAndGet()>=2) {
+                exchange.sendResponseHeaders(403,-1); exchange.close()
+            } else serveRange(exchange)
+        }
+        server.createContext("/backup") { exchange ->
+            backupHits.incrementAndGet(); serveRange(exchange)
+        }
+        server.start()
+        val client=OkHttpClient()
+        try {
+            val base="http://127.0.0.1:${server.address.port}"
+            val remote=RemoteVideo(client,StreamInfo("$base/primary",null,"1080P","$base/backup")).prepare()
+            val chunk=remote.read(256*1024L,64*1024)
+            assertArrayEquals(data.copyOfRange(256*1024,320*1024),chunk)
+            // Subsequent read stays on backupUrl without hitting expired primary again.
+            val next=remote.read(320*1024L,32*1024)
+            assertArrayEquals(data.copyOfRange(320*1024,352*1024),next)
+            assertEquals(2,primaryHits.get())
+            assertEquals(2,backupHits.get())
+            remote.close()
+        } finally { server.stop(0); client.connectionPool.evictAll(); client.dispatcher.executorService.shutdownNow() }
+    }
+
+    @Test fun `large moov beyond 256KiB is retained in prefix so initial read does not redownload it`() {
+        val moovBody=ByteArray(300*1024) { (it%199).toByte() }
+        val head=box("ftyp","isom0000".toByteArray())+box("moov",moovBody)
+        val data=head+ByteArray(1024*1024-head.size) { (it%239).toByte() }
+        withServer(data,512*1024) { server,client ->
+            val remote=RemoteVideo(client,StreamInfo(server.url,null,"1080P")).prepare()
+            val requestsAfterPrepare=server.served.size
+            assertEquals(2,requestsAfterPrepare)
+            val readHeader=remote.read(0,head.size)
+            assertArrayEquals(head,readHeader)
+            assertEquals("reading prepared header should not hit CDN again",requestsAfterPrepare,server.served.size)
+            remote.close()
+        }
+    }
+
+    @Test fun `403 with no working backup throws StreamHttpStatusException marked expired`() {
+        val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
+        server.createContext("/video") { exchange -> exchange.sendResponseHeaders(403,-1); exchange.close() }
+        server.start()
+        val client=OkHttpClient()
+        try {
+            val url="http://127.0.0.1:${server.address.port}/video"
+            val remote=RemoteVideo(client,StreamInfo(url,null,"1080P"))
+            val ex=assertThrows(StreamHttpStatusException::class.java) { remote.prepare() }
+            assertEquals(403,ex.code)
+            assertTrue(ex.isAddressExpired)
+            assertFalse(ex.isRetryableStatus)
+            remote.close()
+        } finally { server.stop(0); client.connectionPool.evictAll(); client.dispatcher.executorService.shutdownNow() }
+    }
 }

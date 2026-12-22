@@ -21,6 +21,24 @@ class MediaCryptoTest {
         assertArrayEquals(expected,MediaCrypto.decrypt(source,0,key,prepared))
         assertArrayEquals(expected.copyOfRange(22,47),MediaCrypto.decrypt(source.copyOfRange(22,47),22,key,prepared))
     }
+    @Test fun ctrCounterWrapsAcross128BitsAndHandlesMultipleSamples() {
+        val nearWrapIv=hex("fffffffffffffffffffffffffffffffe")
+        val cipherData=ByteArray(80) { (it * 31 + 7).toByte() }
+        val sample=MediaCrypto.Sample(10,90,nearWrapIv)
+        val prepared=MediaCrypto.Prepared(byteArrayOf(),listOf(sample))
+        val actual=MediaCrypto.decrypt(ByteArray(10)+cipherData,0,key,prepared)
+        // Reference calculation with BigInteger matching the original semantics.
+        val expected=(ByteArray(10)+cipherData).copyOf()
+        for(block in 0 until 5) {
+            val counter=(java.math.BigInteger(1,nearWrapIv)+java.math.BigInteger.valueOf(block.toLong()))
+                .and(java.math.BigInteger.ONE.shiftLeft(128)-java.math.BigInteger.ONE).toByteArray()
+            val ivBytes=ByteArray(16)
+            counter.copyInto(ivBytes,maxOf(0,16-counter.size),maxOf(0,counter.size-16),counter.size)
+            val dec=aes("CTR",key,ivBytes,cipherData.copyOfRange(block*16,block*16+16))
+            dec.copyInto(expected,10+block*16)
+        }
+        assertArrayEquals(expected,actual)
+    }
     private fun box(type: String,body: ByteArray)=be32(body.size+8)+type.toByteArray()+body
     private fun fixture(codec: String="avc1",auxSize: Int=8): ByteArray {
         val ftyp=box("ftyp","isom0000".toByteArray())

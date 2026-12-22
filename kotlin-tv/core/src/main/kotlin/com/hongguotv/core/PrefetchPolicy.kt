@@ -71,7 +71,9 @@ object PrefetchPolicy {
      *
      * @param playingFor how long the current episode has been playing.
      * @param bufferedAhead how much of the current episode is already buffered.
+     * @param bufferedToEnd true when the current episode has already been buffered to its end
+     *   (e.g. less than [BUFFER_AHEAD_MS] remains in the episode).
      */
-    fun shouldPrepare(playingFor: Long, bufferedAhead: Long): Boolean =
-        playingFor >= SETTLE_MS && bufferedAhead >= BUFFER_AHEAD_MS
+    fun shouldPrepare(playingFor: Long, bufferedAhead: Long, bufferedToEnd: Boolean = false): Boolean =
+        playingFor >= SETTLE_MS && (bufferedAhead >= BUFFER_AHEAD_MS || bufferedToEnd)
 }

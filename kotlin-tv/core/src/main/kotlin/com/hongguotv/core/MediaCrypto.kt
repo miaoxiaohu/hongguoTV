@@ -2,7 +2,9 @@
 package com.hongguotv.core
 
 import java.io.IOException
-import java.math.BigInteger
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 object MediaCrypto {
     data class Sample(val start: Long, val end: Long, val iv: ByteArray, val encryptedOffset: Long = 0)
@@ -159,6 +161,14 @@ object MediaCrypto {
         if(timescale<=0L||duration<=0L) return null
         return duration*1000L/timescale
     }
+    private fun addCounter128(iv: ByteArray, blockOffset: Long, out: ByteArray) {
+        var carry = blockOffset
+        for (i in 15 downTo 0) {
+            val sum = (iv[i].toInt() and 0xFF).toLong() + (carry and 0xFFL)
+            out[i] = (sum and 0xFFL).toByte()
+            carry = (carry ushr 8) + (sum ushr 8)
+        }
+    }
     fun decrypt(data: ByteArray,start: Long,key: ByteArray?,prepared: Prepared): ByteArray {
         require(start>=0)
         val result=data.copyOf(); val end=start+data.size
@@ -167,14 +177,26 @@ object MediaCrypto {
         val samples=prepared.samples
         var low=0; var high=samples.size
         while(low<high) { val middle=(low+high) ushr 1; if(samples[middle].end<=start) low=middle+1 else high=middle }
+        if(low>=samples.size || samples[low].start>=end) return result
+        val cipher=Cipher.getInstance("AES/CTR/NoPadding")
+        val keySpec=SecretKeySpec(key,"AES")
+        val iv=ByteArray(16)
+        var scratch=ByteArray(0)
         for(i in low until samples.size) {
             val sample=samples[i]; if(sample.start>=end) break
             val begin=maxOf(start,sample.start); val stop=minOf(end,sample.end); if(begin>=stop) continue
+            val len=(stop-begin).toInt()
+            val dstOffset=(begin-start).toInt()
             val relative=begin-sample.start+sample.encryptedOffset; val skip=(relative%16).toInt()
-            val counter=(BigInteger(1,sample.iv)+BigInteger.valueOf(relative/16)).and(BigInteger.ONE.shiftLeft(128)-BigInteger.ONE).toByteArray()
-            val iv=ByteArray(16); counter.copyInto(iv,maxOf(0,16-counter.size),maxOf(0,counter.size-16),counter.size)
-            val decrypted=aes("CTR",key,iv,ByteArray(skip)+result.copyOfRange((begin-start).toInt(),(stop-start).toInt()))
-            decrypted.copyInto(result,(begin-start).toInt(),skip)
+            addCounter128(sample.iv,relative/16,iv)
+            cipher.init(Cipher.DECRYPT_MODE,keySpec,IvParameterSpec(iv))
+            val totalLen=skip+len
+            if(scratch.size<totalLen) scratch=ByteArray(totalLen)
+            if(skip>0) scratch.fill(0,0,skip)
+            result.copyInto(scratch,skip,dstOffset,dstOffset+len)
+            val written=cipher.doFinal(scratch,0,totalLen,scratch,0)
+            if(written<totalLen) throw IOException("视频解密长度异常")
+            scratch.copyInto(result,dstOffset,skip,totalLen)
         }
         return result
     }

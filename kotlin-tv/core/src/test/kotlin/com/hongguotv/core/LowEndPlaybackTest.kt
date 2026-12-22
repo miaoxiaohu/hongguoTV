@@ -66,6 +66,8 @@ class LowEndPlaybackTest {
         assertTrue("门槛要对齐播放器的最小缓冲", PrefetchPolicy.BUFFER_AHEAD_MS >= 15_000L)
         assertFalse("缓冲没到位就不预取", PrefetchPolicy.shouldPrepare(20_000,PrefetchPolicy.BUFFER_AHEAD_MS-1))
         assertTrue("缓冲到位了才预取", PrefetchPolicy.shouldPrepare(20_000,PrefetchPolicy.BUFFER_AHEAD_MS))
+        assertTrue("剩余不足15秒但已缓冲到片尾也应预取", PrefetchPolicy.shouldPrepare(20_000,4_000,bufferedToEnd=true))
+        assertFalse("尚未播稳即使缓冲到片尾也不预取", PrefetchPolicy.shouldPrepare(3_000,4_000,bufferedToEnd=true))
     }
     @Test fun theTransportThePreparationBorrowsIsThePlaybackTransport() {
         // 准备下一集用的客户端，命中之后就是这一集自己的传输客户端。所以它必须带得住整集下载：

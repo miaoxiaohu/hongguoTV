@@ -7,9 +7,25 @@ import okhttp3.Request
 import java.io.Closeable
 import java.io.IOException
 
+/**
+ * CDN returned an unexpected HTTP status code while reading media bytes.
+ *
+ * Carrying the status code lets the player distinguish expired URLs (401/403/404/410), which
+ * cannot be fixed by retrying the same URL, from transient CDN hiccups (408/429/5xx).
+ */
+class StreamHttpStatusException(val code: Int) : IOException("视频服务器不支持分段读取（HTTP $code）") {
+    val isAddressExpired: Boolean get() = code == 401 || code == 403 || code == 404 || code == 410
+    val isRetryableStatus: Boolean get() = code == 408 || code == 429 || code in 500..599
+}
+
+/** CDN reported a different total resource size mid-stream, requiring a fresh lookup. */
+class StreamResourceChangedException : IOException("视频资源已变化，请重试")
+
 /** One playback stream. No listening socket or local HTTP service. */
 class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeable {
     @Volatile private var closed=false
+    @Volatile private var activeUrl=info.url
+    @Volatile private var switchedToBackup=false
     private val calls=mutableSetOf<Call>()
     data class Range(val bytes: ByteArray,val total: Long)
     /**
@@ -35,28 +51,22 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
     @Volatile var durationMs: Long=0; private set
 
     /**
-     * One request for the bytes of [start]..[end].
-     *
-     * RFC 7233 lets a server answer with less than was asked for, so a shorter range is not a
-     * failure by itself. What has to hold is that the bytes start where the request did and
-     * that they do not run past the resource - a range that starts somewhere else, or one that
-     * claims more than the file holds, is a real mismatch and the episode cannot be assembled
-     * from it.
+     * One HTTP range call against a specific [url] for [start]..[end].
      */
-    private fun requestRange(start: Long,end: Long): Range {
-        val request=Request.Builder().url(info.url).header("User-Agent",VendorConstants.VIDEO_UA).header("Referer","https://novel.snssdk.com/").header("Range","bytes=$start-$end").header("Accept-Encoding","identity").build()
+    private fun requestRangeOnce(url: String, start: Long, end: Long): Range {
+        val request=Request.Builder().url(url).header("User-Agent",VendorConstants.VIDEO_UA).header("Referer","https://novel.snssdk.com/").header("Range","bytes=$start-$end").header("Accept-Encoding","identity").build()
         val call=http.newCall(request)
         synchronized(calls) { if(closed) throw IOException("播放请求已取消"); calls+=call }
         try {
             return RequestScope.execute(call) { response ->
-                if(response.code!=206) throw IOException("视频服务器不支持分段读取（HTTP ${response.code}）")
+                if(response.code!=206) throw StreamHttpStatusException(response.code)
                 val match=Regex("bytes (\\d+)-(\\d+)/(\\d+)").matchEntire(response.header("Content-Range").orEmpty()) ?: throw IOException("视频分段响应异常")
                 val (begin,finish,size)=match.destructured
                 val full=size.toLong()
                 if(full<=0) throw IOException("视频分段范围不匹配")
                 val from=begin.toLong(); val to=finish.toLong()
                 if(from!=start || to<from || to>full-1) throw IOException("视频分段范围不匹配")
-                if(total!=0L && full!=total) throw IOException("视频资源已变化，请重试")
+                if(total!=0L && full!=total) throw StreamResourceChangedException()
                 // A server may stop short of the requested end, and may even answer with more
                 // than was asked for; only the bytes inside the request are used.
                 val usable=minOf(to,end)
@@ -65,6 +75,46 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
                 Range(bytes,full)
             }
         } finally { synchronized(calls) { calls-=call } }
+    }
+
+    /**
+     * One request for the bytes of [start]..[end], with chunk-level resilience:
+     * - On transient transport drop / 5xx / expired primary CDN URL, fail over to [StreamInfo.backupUrl]
+     *   when available (still enforcing total-length match so main/backup bytes never mix).
+     * - On transient transport drop / 5xx with no backup left, retry once after a short pause so a
+     *   single CDN hiccup does not tear down the whole player.
+     */
+    private fun requestRange(start: Long,end: Long): Range {
+        val url=activeUrl
+        try { return requestRangeOnce(url,start,end) }
+        catch(first: Exception) {
+            if(closed || isCancellation(first)) throw first
+            val retryable=(first is StreamHttpStatusException && first.isRetryableStatus) || isNetworkFailure(first)
+            val canTryBackup=info.backupUrl.isNotEmpty() && !switchedToBackup && url!=info.backupUrl &&
+                (retryable || (first is StreamHttpStatusException && first.isAddressExpired))
+            if(canTryBackup) {
+                try {
+                    val result=requestRangeOnce(info.backupUrl,start,end)
+                    activeUrl=info.backupUrl
+                    switchedToBackup=true
+                    return result
+                } catch(backup: Exception) {
+                    if(closed || isCancellation(backup)) throw backup
+                    first.addSuppressed(backup)
+                    // Backup failed too; if primary was expired (403/410/404), do not retry primary.
+                    if(!retryable) throw first
+                }
+            }
+            if(!retryable) throw first
+            try { Thread.sleep(RANGE_RETRY_DELAY_MS) }
+            catch(_: InterruptedException) { Thread.currentThread().interrupt(); throw CancelledException() }
+            if(closed) throw IOException("播放请求已取消")
+            try { return requestRangeOnce(activeUrl,start,end) }
+            catch(second: Exception) {
+                second.addSuppressed(first)
+                throw second
+            }
+        }
     }
 
     /**
@@ -94,9 +144,11 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
     @Synchronized fun prepare(): RemoteVideo {
         if(::prepared.isInitialized) return this
         val first=range(0,256*1024-1); total=first.total
-        prefix=first.bytes
         val end=MediaCrypto.headerEnd(first.bytes,total)
         val header=if(end>first.bytes.size) first.bytes+range(first.bytes.size.toLong(),end-1L).bytes else first.bytes.copyOf(end)
+        // Retain the full downloaded header in prefix when moov extends past 256 KiB so warm() and
+        // ExoPlayer's initial reads do not fetch the same tail bytes from the CDN a second time.
+        prefix=if(header.size>first.bytes.size) header else first.bytes
         val index=MediaCrypto.prepare(header,info.key)
         if(index.samples.any { it.end>total }) throw IOException("视频样本超出资源大小")
         durationMs=MediaCrypto.mediaDurationMs(header) ?: 0L
@@ -140,6 +192,8 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
     private companion object {
         /** How many times one range may be continued before the server counts as broken. */
         const val MAX_RANGE_CONTINUATIONS=64
+        /** Short pause before a single chunk-level retry on transient CDN/transport failure. */
+        const val RANGE_RETRY_DELAY_MS=200L
         /**
          * How long a resource may be before it counts as a sample rather than an episode.
          *
